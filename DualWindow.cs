@@ -82,5 +82,10 @@ internal static class DualWindow
         }
         finally { input.Release(); }
     }
+    public static bool BringForCalibration(IntPtr h)
+    {
+        if(!TryBounds(h,out _)) return false;
+        return Focused(h) || SetForegroundWindow(h);
+    }
     public static bool Focused(IntPtr h) => GetForegroundWindow()==h;
 }
