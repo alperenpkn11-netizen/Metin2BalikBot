@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - DUAL-CLIENT-V1
 
 jobs:
   build:
@@ -24,5 +25,5 @@ jobs:
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
-          name: Metin2BalikBot-Windows10-x64
+          name: Metin2BalikBot-DUAL-CLIENT-V1-Windows-x64
           path: publish/
