@@ -133,22 +133,86 @@ private void StyleActionButtons()
 };
     private readonly Point?[] baitPoints = new Point?[5];
     private readonly Mat?[] baitReferences = new Mat?[5];
-    private readonly string settingsPath = Path.Combine(
-    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-    "Metin2BalikBot",
-    "bait-settings.json");
+    private readonly string settingsPath;
+    private readonly int clientNo;
+    private MainForm? secondClient;
+    private IntPtr gameHandle;
+    private uint gamePid;
+    private System.Drawing.Size gameSize;
+    private Point fishOrigin = new(355,183);
+    private bool configuring;
+    private readonly System.Windows.Forms.Timer emergencyTimer = new() { Interval=100 };
+    private readonly Button selectWindow = new() { Text="Pencere sec (3 sn)", Width=400, Height=34 };
+    private readonly Button selectFish = new() { Text="Balik simgesi merkezini sec (3 sn)", Width=400, Height=34 };
+    private void Post(Action action)
+    {
+        if(IsDisposed || Disposing || !IsHandleCreated) return;
+        try { BeginInvoke(new Action(() => { if(!IsDisposed && !Disposing) action(); })); }
+        catch(InvalidOperationException) { }
+    }
+    private bool CanConfigure() => !licenseBlocked && cancellation==null && !configuring && !DualWindow.AnyRunning;
+    private async Task PickWindowAsync()
+    {
+        if(!CanConfigure()) { MessageBox.Show("Once iki client'i de durdurun."); return; }
+        configuring=true;
+        try
+        {
+            status.Text="3 sn: fareyi oyun penceresine goturun.";
+            await Task.Delay(3000);
+            if(IsDisposed) return;
+            var h=DualWindow.At(Cursor.Position);
+            if(!DualWindow.CanSelect(h) || !DualWindow.TryBounds(h,out var b))
+                { status.Text="Gecerli oyun penceresi secilmedi."; return; }
+            gameHandle=h; gamePid=DualWindow.ProcessId(h); gameSize=b.Size;
+            gameWindowTitle.Text=DualWindow.Title(h)+" ["+h.ToInt64().ToString("X")+"]";
+            status.Text="Pencere secildi. Yemleri ve ROI'yi kontrol edin.";
+        }
+        finally { configuring=false; }
+    }
+    private async Task PickFishAsync()
+    {
+        if(!CanConfigure() || gameHandle==IntPtr.Zero) { MessageBox.Show("Iki client durmus olmali; once pencereyi secin."); return; }
+        configuring=true;
+        try
+        {
+            status.Text="3 sn: fareyi balik simgesinin beklenen merkezine goturun.";
+            await Task.Delay(3000);
+            if(IsDisposed) return;
+            var p=Cursor.Position;
+            if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize || DualWindow.At(p)!=gameHandle)
+                { status.Text="ROI secilemedi."; return; }
+            var roi=new Rectangle(p.X-50,p.Y-50,100,100);
+            if(!DualWindow.Visible(gameHandle,roi)) { status.Text="ROI pencere icinde ve gorunur olmali."; return; }
+            fishOrigin=new Point(roi.X-b.X,roi.Y-b.Y);
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+            File.WriteAllText(settingsPath+".roi",$"{fishOrigin.X},{fishOrigin.Y}");
+            status.Text="Balik algilama alani kaydedildi.";
+        }
+        catch(Exception ex) { if(!IsDisposed) status.Text=ex.Message; }
+        finally { configuring=false; }
+    }
     private int currentBaitIndex = 0;
     private int[] baitUseCounts = new int[5];
     private CancellationTokenSource? cancellation;
     private readonly List<Mat> templates = new();
 
-    public MainForm()
+    public MainForm(int clientNo=1)
     {
+        this.clientNo=clientNo;
+        settingsPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Metin2BalikBot",$"dual-v1-client-{clientNo}-bait.json");
+        try
+        {
+            var xy=File.ReadAllText(settingsPath+".roi").Split(',');
+            if(xy.Length==2 && int.TryParse(xy[0],out int x) && int.TryParse(xy[1],out int y)) fishOrigin=new Point(x,y);
+        }
+        catch(IOException) { }
+        catch(UnauthorizedAccessException) { }
     StyleActionButtons();
-        Text = "🎣 METİN2 | FISHING BOT";
+        Text = $"METIN2 FISHING DUAL | CLIENT {clientNo}";
         BackColor = Color.FromArgb(13, 20, 35);
         StartPosition = FormStartPosition.CenterScreen;
-        Size = new System.Drawing.Size(500, 600);
+        Size = new System.Drawing.Size(500, 720);
 MinimumSize = new System.Drawing.Size(500, 600);
 ForeColor = Color.White;
         LoadBaitSettings();
@@ -264,7 +328,11 @@ gameWindowTitle.BackColor = Color.FromArgb(25, 35, 55);
 gameWindowTitle.ForeColor = Color.White;
 
 controls.Controls.Add(windowTitleLabel);
+gameWindowTitle.ReadOnly=true;
+controls.AutoScroll=true;
 controls.Controls.Add(gameWindowTitle);
+controls.Controls.Add(selectWindow);
+selectWindow.Click += async (_,_) => await PickWindowAsync();
 
 var statusPanel = new Panel
 {
@@ -479,6 +547,22 @@ settingsControls.Controls.Add(timeoutLabel);
 settingsControls.Controls.Add(timeout);
 settingsControls.Controls.Add(thresholdLabel);
 settingsControls.Controls.Add(threshold);
+settingsControls.Controls.Add(selectFish);
+selectFish.Click += async (_,_) => await PickFishAsync();
+if(clientNo==1)
+{
+    var openSecond=new Button { Text="CLIENT 2 panelini ac", Width=400, Height=40 };
+    settingsControls.Controls.Add(openSecond);
+    openSecond.Click += (_,_) =>
+    {
+        if(licenseBlocked) return;
+        if(secondClient==null || secondClient.IsDisposed) secondClient=new MainForm(2);
+        if(!secondClient.Visible) secondClient.Show();
+        secondClient.Activate();
+    };
+}
+emergencyTimer.Tick += (_,_) => { if(cancellation!=null && DualWindow.Emergency) StopBot(); };
+emergencyTimer.Start();
 
 settingsTab.Controls.Add(settingsControls);
 
@@ -491,10 +575,19 @@ Controls.Add(tabs);
 
     chooseBaitButtons[i].Click += async (_, _) =>
     {
-        status.Text = "3 saniye içinde yem kutusunun ortasına fareyi getir...";
-        await Task.Delay(3000);
-
-        baitPoints[index] = Cursor.Position;
+        if(!CanConfigure() || gameHandle==IntPtr.Zero) { MessageBox.Show("Iki client'i durdurup once oyun penceresini secin."); return; }
+        configuring=true;
+        try
+        {
+            status.Text = "3 saniye icinde yem kutusunun ortasina fareyi getir...";
+            await Task.Delay(3000);
+            if(IsDisposed) return;
+            var p=Cursor.Position;
+            if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize || DualWindow.At(p)!=gameHandle)
+                { status.Text="Yem bu oyun penceresinde degil."; return; }
+            baitPoints[index] = new Point(p.X-b.X,p.Y-b.Y);
+        }
+        finally { configuring=false; }
         SaveBaitSettings();
         baitCoordinateLabels[index].Text =
     $"Koordinat: X={baitPoints[index]!.Value.X}, Y={baitPoints[index]!.Value.Y}";
@@ -520,10 +613,13 @@ baitStatusLabels[index].ForeColor = Color.LightGreen;
             licenseTimer.Stop();
             licenseDisplayTimer.Stop();
 
-            foreach (var image in templates)
-                image.Dispose();
-
-            templates.Clear();
+            emergencyTimer.Stop();
+            secondClient?.Close();
+            if(cancellation==null)
+            {
+                foreach(var image in templates) image.Dispose();
+                templates.Clear();
+            }
         };
 
         Shown += async (_, _) =>
@@ -647,6 +743,7 @@ baitStatusLabels[index].ForeColor = Color.LightGreen;
         licenseDisplayTimer.Stop();
 
         StopBot();
+        if(secondClient!=null && !secondClient.IsDisposed) secondClient.BlockLicense(message);
 
         start.Enabled = false;
 
@@ -709,107 +806,58 @@ catch
 }
    private void StartBot()
 {
-    if (licenseBlocked)
+    if(licenseBlocked || cancellation!=null || configuring) return;
+    if(!baitPoints.Any(p=>p.HasValue)) { MessageBox.Show("Once en az bir yem secin."); return; }
+    if(!DualWindow.TryBounds(gameHandle,out var bounds) || bounds.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
+        { MessageBox.Show("Once oyun penceresini yeniden secin."); return; }
+    var roi=new Rectangle(bounds.X+fishOrigin.X,bounds.Y+fishOrigin.Y,100,100);
+    if(!DualWindow.Visible(gameHandle,roi)) { MessageBox.Show("Balik alani kapali. Pencereleri yan yana acik birakin."); return; }
+    if(!DualWindow.Claim(gameHandle)) { MessageBox.Show("Bu oyun penceresi diger client tarafindan kullaniliyor."); return; }
+    try
     {
-        MessageBox.Show("Lisans geçersiz. Bot başlatılamaz.");
-        return;
+        foreach(var image in templates) image.Dispose();
+        templates.Clear();
+        for(int i=1;i<=6;i++)
+        {
+            string path=Path.Combine(AppContext.BaseDirectory,$"balik{i}.png");
+            var image=Cv2.ImRead(path,ImreadModes.Color);
+            if(image.Empty()) { image.Dispose(); throw new IOException("Balik sablonu okunamadi: "+path); }
+            templates.Add(image);
+        }
+        int waitSeconds=(int)timeout.Value;
+        double minScore=(double)threshold.Value/100.0;
+        currentBaitIndex=Array.FindIndex(baitPoints,p=>p.HasValue);
+        baitUseCounts=new int[5];
+        var cts=new CancellationTokenSource(); cancellation=cts;
+        start.Enabled=false; stop.Enabled=true; selectWindow.Enabled=false; selectFish.Enabled=false;
+        foreach(var button in chooseBaitButtons) button.Enabled=false;
+        status.Text="BOT CALISIYOR"; status.ForeColor=Color.LightGreen;
+        _=Task.Run(()=>BotLoop(cts,waitSeconds,minScore));
     }
-
-    if (!baitPoints.Any(p => p.HasValue))
-{
-    MessageBox.Show("Önce en az bir yem konumu seç.");
-    return;
-}
-
-   templates.Clear();
-
-string[] imageNames =
-{
-    "balik1.png",
-    "balik2.png",
-    "balik3.png",
-    "balik4.png",
-    "balik5.png",
-    "balik6.png"
-};
-
-foreach (string imageName in imageNames)
-{
-    string imagePath = Path.Combine(AppContext.BaseDirectory, imageName);
-
-    if (!File.Exists(imagePath))
+    catch(Exception ex)
     {
-        MessageBox.Show("Balık görseli bulunamadı: " + imageName);
-        return;
+        DualWindow.Release(gameHandle);
+        foreach(var image in templates) image.Dispose(); templates.Clear();
+        MessageBox.Show(ex.Message);
     }
-
-    Mat image = Cv2.ImRead(imagePath, ImreadModes.Color);
-
-    if (image.Empty())
-    {
-        image.Dispose();
-        MessageBox.Show("Balık görseli okunamadı: " + imageName);
-        return;
-    }
-
-     templates.Add(image);
 }
-
-int waitSeconds = (int)timeout.Value;
-currentBaitIndex = Array.FindIndex(baitPoints, p => p.HasValue);
-    double minScore = (double)threshold.Value / 100.0;
-if (string.IsNullOrWhiteSpace(gameWindowTitle.Text))
-{
-    MessageBox.Show("Lütfen Metin2 oyun penceresinin adını girin.");
-    return;
-}
-
-if (!NativeInput.ActivateGameWindow(gameWindowTitle.Text))
-{
-    MessageBox.Show("Oyun penceresi bulunamadı! Pencere adını kontrol edin.");
-    return;
-}
-Thread.Sleep(500);
-    cancellation = new CancellationTokenSource();
-    var token = cancellation.Token;
-
-    start.Enabled = false;
-    stop.Enabled = true;
-    foreach (var button in chooseBaitButtons)
-    button.Enabled = false;
-    status.Text = "● BOT ÇALIŞIYOR";
-status.ForeColor = Color.LightGreen;
-status.Parent.BackColor = Color.FromArgb(20, 65, 50);
-
-    _ = Task.Run(() => BotLoop(token, waitSeconds, minScore));
-}
-
 private void StopBot()
 {
     cancellation?.Cancel();
-    start.Enabled = true;
-    stop.Enabled = false;
-    foreach (var button in chooseBaitButtons)
-    button.Enabled = true;
-    status.Text = "● BOT DURDURULDU";
-status.ForeColor = Color.White;
-status.Parent.BackColor = Color.FromArgb(100, 30, 40);
+    stop.Enabled=false;
+    if(cancellation!=null) status.Text="Durduruluyor...";
 }
 private bool FindBite(double minScore)
 {
-    using var bmp = new Bitmap(
-        Screen.PrimaryScreen!.Bounds.Width,
-        Screen.PrimaryScreen.Bounds.Height);
-    using (var g = Graphics.FromImage(bmp))
-    {
-        g.CopyFromScreen(
-            Screen.PrimaryScreen.Bounds.Location,
-            Point.Empty,
-            bmp.Size);
-    }
-using var rawScreen = BitmapConverter.ToMat(bmp);
-var fishArea = new OpenCvSharp.Rect(355, 183, 100, 100);
-using var croppedScreen = new Mat(rawScreen, fishArea);
+    if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
+        throw new InvalidOperationException("Oyun penceresi kapandi veya boyutu degisti.");
+    var roi=new Rectangle(b.X+fishOrigin.X,b.Y+fishOrigin.Y,100,100);
+    if(!DualWindow.Visible(gameHandle,roi))
+        throw new InvalidOperationException("Balik alani kapali; iki pencere de gorunur olmali.");
+    using var bmp=new Bitmap(100,100);
+    using(var g=Graphics.FromImage(bmp)) g.CopyFromScreen(roi.Location,Point.Empty,bmp.Size);
+    if(!DualWindow.Visible(gameHandle,roi)) return false;
+    using var croppedScreen=BitmapConverter.ToMat(bmp);
     using var screenGray = new Mat();
 
    if (croppedScreen.Channels() == 4)
@@ -860,161 +908,65 @@ else
             bestLocation = maxLocation;
         }
     }
-if (!IsDisposed && IsHandleCreated)
-    BeginInvoke(new Action(() =>
-    {
-      status.Text = $"Skor: {bestScore * 100:F1}% | X: {bestLocation.X + 295} | Y: {bestLocation.Y + 153}";
-    }));
-Console.WriteLine($"Skor: {bestScore:F3} | X: {bestLocation.X} | Y: {bestLocation.Y}");
-    return bestScore >= minScore;
+Post(()=>status.Text=$"Skor: {bestScore*100:F1}% | Client {clientNo}");
+    return bestScore>=minScore;
 }
-private Mat CaptureBaitSlot(Point slot)
+private async Task BotLoop(CancellationTokenSource cts,int waitSeconds,double minScore)
 {
-    using var bmp = new Bitmap(
-        Screen.PrimaryScreen!.Bounds.Width,
-        Screen.PrimaryScreen.Bounds.Height);
-
-    using (var g = Graphics.FromImage(bmp))
-    {
-        g.CopyFromScreen(
-            Screen.PrimaryScreen.Bounds.Location,
-            Point.Empty,
-            bmp.Size);
-    }
-
-    int x = slot.X - 10;
-    int y = slot.Y - 10;
-
-    using var crop = bmp.Clone(
-        new Rectangle(x, y, 20, 20),
-        bmp.PixelFormat);
-
-    return BitmapConverter.ToMat(crop);
-}
-private void CaptureBaitReferences()
-{
-    for (int i = 0; i < baitPoints.Length; i++)
-    {
-        if (!baitPoints[i].HasValue)
-            continue;
-
-        baitReferences[i]?.Dispose();
-
-        baitReferences[i] = CaptureBaitSlot(
-            baitPoints[i]!.Value);
-    }
-}
-
-private bool IsBaitSlotEmpty(Point slot)
-{
-    int index = Array.FindIndex(
-        baitPoints,
-        p => p.HasValue && p.Value == slot);
-
-    if (index < 0 || baitReferences[index] == null)
-        return false;
-
-    using var current = CaptureBaitSlot(slot);
-    using var diff = new Mat();
-
-    Cv2.Absdiff(baitReferences[index]!, current, diff);
-
-    var mean = Cv2.Mean(diff);
-
-    double difference =
-        (mean.Val0 + mean.Val1 + mean.Val2) / 3.0;
-
-    Console.WriteLine(
-        $"Yem {index + 1} | Görüntü farkı: {difference:F2}");
-
-    return difference > 12;
-}
-private async Task BotLoop(CancellationToken token, int waitSeconds, double minScore)
-{
+    var token=cts.Token;
+    string final="BOT DURDURULDU";
     try
     {
-        NativeInput.ActivateGameWindow(gameWindowTitle.Text);
-        await Task.Delay(500, token);
-
-BeginInvoke(new Action(() => status.Text = "Yem görüntüleri alınıyor..."));
-CaptureBaitReferences();
-BeginInvoke(new Action(() => status.Text = "Yem görüntüleri alındı, bot başlıyor..."));
-       while (!token.IsCancellationRequested)
-{
-    NativeInput.ActivateGameWindow(gameWindowTitle.Text);
-    await Task.Delay(300, token);
-
-    NativeInput.RightClick(baitPoints[currentBaitIndex]!.Value);
-baitUseCounts[currentBaitIndex]++;
-BeginInvoke(new Action(() =>
-{
-    baitCounterLabel.Text =
-        $"Aktif yem: {(currentBaitIndex == 0 ? "Ana Yem" : $"Yedek Yem {currentBaitIndex}")} | Kullanım: {baitUseCounts[currentBaitIndex]} / 200";
-}));
-
-await Task.Delay(5000, token);
-NativeInput.PressSpace();
-
-var deadline = DateTime.UtcNow.AddSeconds(waitSeconds);
-BeginInvoke(new Action(() => status.Text = $"Balık bekleniyor: {waitSeconds} saniye"));
-bool biteFound = false;
-int consecutiveDetections = 0;
-
-while (!token.IsCancellationRequested && DateTime.UtcNow < deadline)
-{
-    if (FindBite(minScore))
-                {
-                    consecutiveDetections++;
-
-                    if (consecutiveDetections >= 1)
-                    {
-                        await Task.Delay(3000, token);
-                        NativeInput.PressSpace();
-                        biteFound = true;
-                        break;
-                    }
-                }
-                else
-                {
-                    consecutiveDetections = 0;
-                }
-
-                await Task.Delay(150, token);
-            }
-
-            await Task.Delay(500, token);
-BeginInvoke(new Action(() =>
-{
-    status.Text = biteFound ? "Balık çekildi - yeni döngü" : "Balık bulunamadı - yeni döngü";
-}));
-if (baitUseCounts[currentBaitIndex] >= 200)
-{
-    currentBaitIndex++;
-
-    if (currentBaitIndex >= baitPoints.Length)
-    {
-        BeginInvoke(new Action(() =>
+        while(!token.IsCancellationRequested)
         {
-            MessageBox.Show("Tüm yemler kullanıldı!");
-            StopBot();
-        }));
-        return;
-    }
-}
+            token.ThrowIfCancellationRequested();
+            if(DualWindow.Emergency) break;
+            int i=currentBaitIndex;
+            if(i<0 || !baitPoints[i].HasValue) { final="Yem kalmadi"; break; }
+            await DualWindow.SendAsync(gameHandle,gamePid,gameSize,baitPoints[i]!.Value,token);
+            int count=++baitUseCounts[i];
+            Post(()=>baitCounterLabel.Text=$"Yem {i+1} | Kullanim: {count}/200");
+            await Task.Delay(5000,token);
+            await DualWindow.SendAsync(gameHandle,gamePid,gameSize,null,token);
+            var deadline=DateTime.UtcNow.AddSeconds(waitSeconds);
+            bool found=false;
+            while(DateTime.UtcNow<deadline)
+            {
+                token.ThrowIfCancellationRequested();
+                if(DualWindow.Emergency) throw new OperationCanceledException();
+                if(FindBite(minScore))
+                {
+                    await Task.Delay(3000,token);
+                    await DualWindow.SendAsync(gameHandle,gamePid,gameSize,null,token);
+                    found=true; break;
+                }
+                await Task.Delay(150,token);
+            }
+            Post(()=>status.Text=found?"Balik cekildi - yeni dongu":"Balik bulunamadi - yeni dongu");
+            await Task.Delay(500,token);
+            if(count>=200)
+            {
+                currentBaitIndex=-1;
+                for(int n=i+1;n<baitPoints.Length;n++) if(baitPoints[n].HasValue) { currentBaitIndex=n; break; }
+                if(currentBaitIndex<0) { final="Tum secili yemler kullanildi"; break; }
+            }
         }
     }
-    catch (OperationCanceledException) { }
-    catch (Exception ex)
+    catch(OperationCanceledException) { }
+    catch(Exception ex) { final="HATA: "+ex.Message; }
+    finally
     {
-        BeginInvoke(new Action(() =>
-        {
-            status.Text = "HATA: " + ex.Message;
-            start.Enabled = true;
-            stop.Enabled = false;
-            foreach (var button in chooseBaitButtons)
-    button.Enabled = true;
-        }));
-   }
+        foreach(var image in templates) image.Dispose(); templates.Clear();
+        DualWindow.Release(gameHandle);
+        Post(()=>{
+            if(cancellation!=cts) return;
+            cancellation=null; cts.Dispose();
+            start.Enabled=!licenseBlocked; stop.Enabled=false;
+            selectWindow.Enabled=!licenseBlocked; selectFish.Enabled=!licenseBlocked;
+            foreach(var button in chooseBaitButtons) button.Enabled=!licenseBlocked;
+            if(!licenseBlocked) status.Text=final;
+        });
+    }
 }
 }
 
@@ -1108,7 +1060,7 @@ public static void BringGameToFront(string windowTitle)
     ActivateGameWindow(windowTitle);
 }
 
-    public static void RightClick(Point p)
+    public static void RightClick(Point p,IntPtr expected,CancellationToken token)
     {
         Point oldPosition = Cursor.Position;
         int steps = 10;
@@ -1118,6 +1070,8 @@ public static void BringGameToFront(string windowTitle)
             int x = oldPosition.X + (p.X - oldPosition.X) * i / steps;
             int y = oldPosition.Y + (p.Y - oldPosition.Y) * i / steps;
 
+            token.ThrowIfCancellationRequested();
+            if(!DualWindow.Focused(expected) || DualWindow.Emergency) throw new OperationCanceledException();
             Cursor.Position = new Point(x, y);
             Thread.Sleep(20);
         }
@@ -1140,13 +1094,20 @@ public static void BringGameToFront(string windowTitle)
             }
         };
 
-        SendInput(2, new[] { down, up }, Marshal.SizeOf<INPUT>());
+        token.ThrowIfCancellationRequested();
+        if(!DualWindow.Focused(expected) || DualWindow.At(p)!=expected || Cursor.Position!=p || DualWindow.Emergency)
+            throw new InvalidOperationException("Yem tiklama hedefi degisti.");
+        if(SendInput(2, new[] { down, up }, Marshal.SizeOf<INPUT>())!=2)
+        {
+            SendInput(1,new[]{up},Marshal.SizeOf<INPUT>());
+            throw new InvalidOperationException("Yem komutu basarisiz.");
+        }
 
         Thread.Sleep(150);
         Cursor.Position = oldPosition;
     }
 
-    public static void PressSpace()
+    public static void PressSpace(IntPtr expected,CancellationToken token)
     {
         var down = new INPUT
         {
@@ -1176,8 +1137,10 @@ public static void BringGameToFront(string windowTitle)
             }
         };
 
-        SendInput(1, new[] { down }, Marshal.SizeOf<INPUT>());
-        Thread.Sleep(80);
-        SendInput(1, new[] { up }, Marshal.SizeOf<INPUT>());
+        token.ThrowIfCancellationRequested();
+        if(!DualWindow.Focused(expected) || DualWindow.Emergency) throw new OperationCanceledException();
+        if(SendInput(1,new[]{down},Marshal.SizeOf<INPUT>())!=1) throw new InvalidOperationException("SPACE komutu basarisiz.");
+        try { Thread.Sleep(80); }
+        finally { SendInput(1,new[]{up},Marshal.SizeOf<INPUT>()); }
     }
 }
