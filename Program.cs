@@ -179,7 +179,7 @@ private void StyleActionButtons()
     }
     private async Task StartBothAsync()
     {
-        if(clientNo!=1 || dualStarting || IsDisposed || licenseBlocked) return;
+        if(clientNo!=1 || dualStarting || IsDisposed || licenseBlocked || fishSelectionActive) return;
         var other=secondClient;
         if(other==null || other.IsDisposed)
         {
@@ -242,14 +242,23 @@ private void StyleActionButtons()
     private bool configuring;
     private readonly System.Windows.Forms.Timer emergencyTimer = new() { Interval=100 };
     private readonly Button selectWindow = new() { Text="Pencere sec (3 sn)", Width=400, Height=34 };
-    private readonly Button selectFish = new() { Text="Balik simgesi merkezini sec (3 sn)", Width=400, Height=34 };
+    private readonly Button selectFish = new() { Text="Balik simgesi merkezini sec (5 sn)", Width=400, Height=34 };
     private void Post(Action action)
     {
         if(IsDisposed || Disposing || !IsHandleCreated) return;
         try { BeginInvoke(new Action(() => { if(!IsDisposed && !Disposing) action(); })); }
         catch(InvalidOperationException) { }
     }
-    private bool CanConfigure() => !licenseBlocked && cancellation==null && !configuring && !dualStarting && !DualWindow.AnyRunning;
+    private static bool fishSelectionActive;
+    private readonly Label calibrationStatus = new() { Text="Balik alani: 100 x 100", AutoSize=false, Width=400, Height=52, ForeColor=Color.LightSkyBlue };
+    private readonly PictureBox calibrationPreview = new() { Width=160, Height=160, SizeMode=PictureBoxSizeMode.Zoom, BackColor=Color.Black, BorderStyle=BorderStyle.FixedSingle };
+    private void CalibrationMessage(string message)
+    {
+        if(IsDisposed || Disposing) return;
+        status.Text=message;
+        calibrationStatus.Text=message;
+    }
+    private bool CanConfigure() => !licenseBlocked && cancellation==null && !configuring && !dualStarting && !fishSelectionActive && !DualWindow.AnyRunning;
     private async Task PickWindowAsync()
     {
         if(!CanConfigure()) { MessageBox.Show("Once iki client'i de durdurun."); return; }
@@ -271,24 +280,63 @@ private void StyleActionButtons()
     private async Task PickFishAsync()
     {
         if(!CanConfigure() || gameHandle==IntPtr.Zero) { MessageBox.Show("Iki client durmus olmali; once pencereyi secin."); return; }
+        var main=clientNo==1?this:primaryClient;
+        var panels=new[] { main, main?.secondClient, this }.Where(f=>f!=null && !f.IsDisposed).Distinct().ToArray();
+        var states=panels.Select(f=>(Form:f!,State:f!.WindowState)).ToArray();
         configuring=true;
+        fishSelectionActive=true;
         try
         {
-            status.Text="3 sn: fareyi balik simgesinin beklenen merkezine goturun.";
-            await Task.Delay(3000);
-            if(IsDisposed) return;
+            if(!DualWindow.TryBounds(gameHandle,out var before) || before.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
+            {
+                CalibrationMessage("Oyun penceresini yeniden secin.");
+                return;
+            }
+            CalibrationMessage("5 saniye: fareyi balik simgesinin merkezine goturun.");
+            DualWindow.BringForCalibration(gameHandle);
+            foreach(var f in states) f.Form.WindowState=FormWindowState.Minimized;
+            DualWindow.BringForCalibration(gameHandle);
+            await Task.Delay(5000);
+            if(IsDisposed || Disposing || licenseBlocked) return;
             var p=Cursor.Position;
-            if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize || DualWindow.At(p)!=gameHandle)
-                { status.Text="ROI secilemedi."; return; }
+            if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize ||
+                DualWindow.ProcessId(gameHandle)!=gamePid || DualWindow.At(p)!=gameHandle)
+            {
+                CalibrationMessage("Secim basarisiz: fare secilen oyun penceresinde olmali.");
+                return;
+            }
             var roi=new Rectangle(p.X-50,p.Y-50,100,100);
-            if(!DualWindow.Visible(gameHandle,roi)) { status.Text="ROI pencere icinde ve gorunur olmali."; return; }
-            fishOrigin=new Point(roi.X-b.X,roi.Y-b.Y);
+            if(!DualWindow.Visible(gameHandle,roi))
+            {
+                CalibrationMessage("100x100 alan oyun penceresi icinde ve gorunur olmali.");
+                return;
+            }
+            using var sample=new Bitmap(100,100);
+            using(var g=Graphics.FromImage(sample)) g.CopyFromScreen(roi.Location,Point.Empty,sample.Size);
+            if(!DualWindow.Visible(gameHandle,roi))
+            {
+                CalibrationMessage("Goruntu kapandi. Tekrar secin.");
+                return;
+            }
+            var newOrigin=new Point(roi.X-b.X,roi.Y-b.Y);
             Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
-            File.WriteAllText(settingsPath+".roi",$"{fishOrigin.X},{fishOrigin.Y}");
-            status.Text="Balik algilama alani kaydedildi.";
+            File.WriteAllText(settingsPath+".roi",$"{newOrigin.X},{newOrigin.Y}");
+            fishOrigin=newOrigin;
+            var oldPreview=calibrationPreview.Image;
+            calibrationPreview.Image=new Bitmap(sample);
+            oldPreview?.Dispose();
+            CalibrationMessage($"Balik alani kaydedildi: X={fishOrigin.X} Y={fishOrigin.Y} (100x100)");
         }
-        catch(Exception ex) { if(!IsDisposed) status.Text=ex.Message; }
-        finally { configuring=false; }
+        catch(Exception ex) { CalibrationMessage("Secim hatasi: "+ex.Message); }
+        finally
+        {
+            try
+            {
+                foreach(var f in states) if(!f.Form.IsDisposed && !f.Form.Disposing) f.Form.WindowState=f.State;
+                if(!IsDisposed && !Disposing) ShowPanel();
+            }
+            finally { configuring=false; fishSelectionActive=false; }
+        }
     }
     private int currentBaitIndex = 0;
     private int[] baitUseCounts = new int[5];
@@ -648,6 +696,9 @@ settingsControls.Controls.Add(timeout);
 settingsControls.Controls.Add(thresholdLabel);
 settingsControls.Controls.Add(threshold);
 settingsControls.Controls.Add(selectFish);
+settingsControls.Controls.Add(calibrationStatus);
+settingsControls.Controls.Add(calibrationPreview);
+settingsControls.AutoScroll=true;
 selectFish.Click += async (_,_) => await PickFishAsync();
 if(clientNo==1)
 {
@@ -739,6 +790,7 @@ baitStatusLabels[index].ForeColor = Color.LightGreen;
             licenseDisplayTimer.Stop();
 
             emergencyTimer.Stop();
+            calibrationPreview.Image?.Dispose();
             secondClient?.Close();
             if(cancellation==null)
             {
@@ -931,7 +983,7 @@ catch
 }
    private void StartBot()
 {
-    if(licenseBlocked || cancellation!=null || configuring) return;
+    if(licenseBlocked || cancellation!=null || configuring || fishSelectionActive) return;
     if(!baitPoints.Any(p=>p.HasValue)) { MessageBox.Show("Once en az bir yem secin."); return; }
     if(!DualWindow.TryBounds(gameHandle,out var bounds) || bounds.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
         { MessageBox.Show("Once oyun penceresini yeniden secin."); return; }
