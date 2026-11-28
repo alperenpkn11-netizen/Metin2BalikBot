@@ -136,6 +136,105 @@ private void StyleActionButtons()
     private readonly string settingsPath;
     private readonly int clientNo;
     private MainForm? secondClient;
+    private readonly MainForm? primaryClient;
+    private bool dualStarting;
+    private void ShowPanel()
+    {
+        if(IsDisposed) return;
+        if(!Visible) Show();
+        if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
+        Activate();
+        BringToFront();
+    }
+    private MainForm? OpenSecond()
+    {
+        if(clientNo!=1 || licenseBlocked || IsDisposed) return null;
+        if(secondClient==null || secondClient.IsDisposed)
+        {
+            secondClient=new MainForm(2,this);
+            var area=Screen.FromControl(this).WorkingArea;
+            secondClient.StartPosition=FormStartPosition.Manual;
+            int x=Right+8;
+            if(x+secondClient.Width>area.Right)
+                x=Left-secondClient.Width-8;
+            if(x<area.Left)
+                x=Math.Min(area.Right-secondClient.Width,Left+80);
+            secondClient.Location=new Point(Math.Max(area.Left,x),
+                Math.Max(area.Top,Math.Min(Top+30,area.Bottom-secondClient.Height)));
+        }
+        secondClient.ShowPanel();
+        return secondClient;
+    }
+    private string? DualSetupError()
+    {
+        if(licenseBlocked) return "Lisans gecersiz.";
+        if(cancellation!=null) return "Client zaten calisiyor; once durdurun.";
+        if(configuring) return "Koordinat secimi devam ediyor.";
+        if(!baitPoints.Any(p=>p.HasValue)) return "En az bir yem secin.";
+        if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize ||
+            DualWindow.ProcessId(gameHandle)!=gamePid) return "Oyun penceresini yeniden secin.";
+        if(!b.Contains(new Rectangle(b.X+fishOrigin.X,b.Y+fishOrigin.Y,100,100)))
+            return "Balik algilama alanini yeniden secin.";
+        return null;
+    }
+    private async Task StartBothAsync()
+    {
+        if(clientNo!=1 || dualStarting || IsDisposed || licenseBlocked) return;
+        var other=secondClient;
+        if(other==null || other.IsDisposed)
+        {
+            OpenSecond();
+            MessageBox.Show("Once CLIENT 2 pencere, yem ve balik alanini ayarlayin.");
+            return;
+        }
+        string? e1=DualSetupError(),e2=other.DualSetupError();
+        if(e1!=null || e2!=null || gameHandle==other.gameHandle)
+        {
+            MessageBox.Show(e1!=null?"CLIENT 1: "+e1:e2!=null?"CLIENT 2: "+e2:
+                "Iki farkli oyun penceresi secilmeli.");
+            return;
+        }
+        dualStarting=true; other.dualStarting=true;
+        bool success=false;
+        try
+        {
+            status.Text="Iki client baslatiliyor...";
+            other.status.Text="Iki client baslatiliyor...";
+            other.WindowState=FormWindowState.Minimized;
+            WindowState=FormWindowState.Minimized;
+            await Task.Delay(500);
+            if(IsDisposed || other.IsDisposed || DualWindow.Emergency) return;
+            e1=DualSetupError(); e2=other.DualSetupError();
+            if(e1!=null || e2!=null)
+            {
+                MessageBox.Show(e1!=null?"CLIENT 1: "+e1:"CLIENT 2: "+e2);
+                return;
+            }
+            if(!DualWindow.TryBounds(gameHandle,out var b1) ||
+               !DualWindow.TryBounds(other.gameHandle,out var b2) ||
+               !DualWindow.Visible(gameHandle,new Rectangle(b1.X+fishOrigin.X,b1.Y+fishOrigin.Y,100,100)) ||
+               !DualWindow.Visible(other.gameHandle,new Rectangle(b2.X+other.fishOrigin.X,b2.Y+other.fishOrigin.Y,100,100)))
+            {
+                MessageBox.Show("Iki oyun penceresi yan yana acik olmali. Balik alanlarinin uzeri kapanmamali.");
+                return;
+            }
+            StartBot();
+            if(cancellation==null) return;
+            other.StartBot();
+            success=other.cancellation!=null;
+        }
+        finally
+        {
+            dualStarting=false;
+            other.dualStarting=false;
+            if(!success && !IsDisposed)
+            {
+                StopBot();
+                if(!other.IsDisposed) other.StopBot();
+                ShowPanel();
+            }
+        }
+    }
     private IntPtr gameHandle;
     private uint gamePid;
     private System.Drawing.Size gameSize;
@@ -150,7 +249,7 @@ private void StyleActionButtons()
         try { BeginInvoke(new Action(() => { if(!IsDisposed && !Disposing) action(); })); }
         catch(InvalidOperationException) { }
     }
-    private bool CanConfigure() => !licenseBlocked && cancellation==null && !configuring && !DualWindow.AnyRunning;
+    private bool CanConfigure() => !licenseBlocked && cancellation==null && !configuring && !dualStarting && !DualWindow.AnyRunning;
     private async Task PickWindowAsync()
     {
         if(!CanConfigure()) { MessageBox.Show("Once iki client'i de durdurun."); return; }
@@ -196,9 +295,10 @@ private void StyleActionButtons()
     private CancellationTokenSource? cancellation;
     private readonly List<Mat> templates = new();
 
-    public MainForm(int clientNo=1)
+    public MainForm(int clientNo=1, MainForm? primaryClient=null)
     {
         this.clientNo=clientNo;
+        this.primaryClient=primaryClient;
         settingsPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "Metin2BalikBot",$"dual-v1-client-{clientNo}-bait.json");
         try
@@ -553,13 +653,7 @@ if(clientNo==1)
 {
     var openSecond=new Button { Text="CLIENT 2 panelini ac", Width=400, Height=40 };
     settingsControls.Controls.Add(openSecond);
-    openSecond.Click += (_,_) =>
-    {
-        if(licenseBlocked) return;
-        if(secondClient==null || secondClient.IsDisposed) secondClient=new MainForm(2);
-        if(!secondClient.Visible) secondClient.Show();
-        secondClient.Activate();
-    };
+    openSecond.Click += (_,_) => OpenSecond();
 }
 emergencyTimer.Tick += (_,_) => { if(cancellation!=null && DualWindow.Emergency) StopBot(); };
 emergencyTimer.Start();
@@ -567,6 +661,37 @@ emergencyTimer.Start();
 settingsTab.Controls.Add(settingsControls);
 
 Controls.Add(tabs);
+var nav=new FlowLayoutPanel
+{
+    Dock=DockStyle.Top, Height=76, Padding=new Padding(6),
+    WrapContents=true, BackColor=Color.FromArgb(25,35,55)
+};
+var switchPanel=new Button
+{
+    Text=clientNo==1?"CLIENT 2 >":"< CLIENT 1",
+    Width=150, Height=29, ForeColor=Color.White, BackColor=Color.FromArgb(35,65,100),
+    FlatStyle=FlatStyle.Flat
+};
+switchPanel.Click+=(_,_)=>{ if(clientNo==1) OpenSecond(); else primaryClient?.ShowPanel(); };
+var startBoth=new Button
+{
+    Text="IKI CLIENT BASLAT", Width=170, Height=29, ForeColor=Color.White,
+    BackColor=Color.FromArgb(25,160,95), FlatStyle=FlatStyle.Flat
+};
+startBoth.Click+=async (_,_)=>{ if(clientNo==1) await StartBothAsync(); else if(primaryClient!=null) await primaryClient.StartBothAsync(); };
+var stopBoth=new Button
+{
+    Text="IKI CLIENT DURDUR", Width=170, Height=29, ForeColor=Color.White,
+    BackColor=Color.FromArgb(190,45,55), FlatStyle=FlatStyle.Flat
+};
+stopBoth.Click+=(_,_)=>{
+    var main=clientNo==1?this:primaryClient;
+    main?.StopBot(); main?.secondClient?.StopBot();
+};
+nav.Controls.Add(switchPanel);
+nav.Controls.Add(startBoth);
+nav.Controls.Add(stopBoth);
+Controls.Add(nav);
 
         for (int i = 0; i < chooseBaitButtons.Length; i++)
 {
@@ -602,7 +727,7 @@ baitStatusLabels[index].ForeColor = Color.LightGreen;
         status.Text = $"{chooseBaitButtons[index].Text} konumu kaydedildi";
     };
 }
-        start.Click += (_, _) => StartBot();
+        start.Click += (_, _) => { if(!dualStarting) StartBot(); };
         stop.Click += (_, _) => StopBot();
         KeyPreview = true;
         KeyDown += (_, e) => { if (e.KeyCode == Keys.F8) StopBot(); };
