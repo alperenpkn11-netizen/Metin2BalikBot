@@ -1,0 +1,58 @@
+name: Publish tested Dual Client V2 to existing download
+on:
+  push:
+    branches: [PUBLISH-DUAL-V2]
+    paths: ['.github/workflows/publish-tested-v2.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: existing-fishing-download
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify tested artifact, preserve previous download and switch asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          release=449521328
+          old_id=761876016
+          original='Metin2BalikBot-Windows10-x64.5.zip'
+          backup='Metin2BalikBot-Windows10-x64.5-previous-v1.zip'
+          staged='Metin2BalikBot-DUAL-V2-staged.zip'
+          expected='sha256:1f6785a8ba65ce3a9fb1e77d0b5e4cc2d312bd4958dd1ff0cf8b7e0a4098a478'
+          old_expected='sha256:ef95753e4667da613193bac55c16db8e8eec2b097d9187ec1c2265f02d5c12a0'
+          endpoint="repos/$GH_REPO/releases/assets"
+          gh api "repos/$GH_REPO/releases/$release" > release.json
+          jq -e --arg name "$original" --arg digest "$old_expected" --argjson id "$old_id" '.assets | any(.id==$id and .name==$name and .digest==$digest)' release.json
+          jq -e --arg backup "$backup" --arg staged "$staged" '.assets | all(.name!=$backup and .name!=$staged)' release.json
+          gh api "repos/$GH_REPO/actions/runs/46204285412" --jq '.conclusion + " " + .head_sha' | grep -Fx 'success b4976be9d4da7845e2f31609d8e5759b66b36f05'
+          gh api "repos/$GH_REPO/actions/artifacts/15286623093/zip" > "$staged"
+          actual="sha256:$(sha256sum "$staged" | cut -d' ' -f1)"
+          test "$actual" = "$expected"
+          unzip -tq "$staged"
+          unzip -Z1 "$staged" | grep -i 'Metin2BalikBot\.exe$'
+          gh release upload v1.0.0 "$staged"
+          gh api "repos/$GH_REPO/releases/$release" > staged-release.json
+          new_id=$(jq -er --arg name "$staged" --arg digest "$expected" '.assets[] | select(.name==$name and .digest==$digest) | .id' staged-release.json)
+          # Keep the old asset intact; restore its original name if the switch fails.
+          restore() {
+            if gh api "$endpoint/$old_id" --jq .name | grep -Fxq "$backup"; then
+              if ! gh api "repos/$GH_REPO/releases/$release" | jq -e --arg name "$original" '.assets | any(.name==$name)' >/dev/null; then
+                gh api --method PATCH "$endpoint/$old_id" -f name="$original" >/dev/null
+              fi
+            fi
+          }
+          trap restore EXIT
+          gh api --method PATCH "$endpoint/$old_id" -f name="$backup" >/dev/null
+          gh api --method PATCH "$endpoint/$new_id" -f name="$original" >/dev/null
+          gh api "repos/$GH_REPO/releases/$release" > final.json
+          jq -e --arg name "$original" --arg digest "$expected" --argjson id "$new_id" '.assets | any(.id==$id and .name==$name and .digest==$digest)' final.json
+          jq -e --arg name "$backup" --arg digest "$old_expected" --argjson id "$old_id" '.assets | any(.id==$id and .name==$name and .digest==$digest)' final.json
+          trap - EXIT
+          echo 'Verified V2 download published; original asset preserved.'
