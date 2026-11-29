@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.IO;
 using System.Drawing;
@@ -8,829 +9,247 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using OpenCvSharp;
 using OpenCvSharp.Extensions;
-using Point = System.Drawing.Point;
+using Point=System.Drawing.Point;
+using Size=System.Drawing.Size;
 namespace Metin2BalikBot;
 
 internal static class Program
 {
     [STAThread]
-  static void Main()
-{
-    ApplicationConfiguration.Initialize();
-
-    using (var licenseForm = new LicenseForm())
+    static void Main()
     {
-        if (licenseForm.ShowDialog() != DialogResult.OK)
-            return;
+        ApplicationConfiguration.Initialize();
+        using(var licenseForm=new LicenseForm())
+        {
+            if(licenseForm.ShowDialog()!=DialogResult.OK) return;
+        }
+        Application.Run(new MainForm());
     }
-
-   Application.Run(new MainForm());
-}
 }
 
 public sealed class MainForm : Form
 {
-    private readonly Label licenseLabel = new()
-    {
-        Text = "LİSANS KONTROL EDİLİYOR...",
-        AutoSize = false,
-        Width = 470,
-        Height = 25,
-        ForeColor = Color.LightGreen,
-        Font = new Font("Segoe UI", 9, FontStyle.Bold),
-        TextAlign = ContentAlignment.MiddleCenter
-    };
-
-    private readonly System.Windows.Forms.Timer licenseTimer = new()
-    {
-        Interval = 600000
-    };
-
-    private string savedLicenseCode = "";
-    private bool licenseCheckRunning = false;
+    private static readonly Color Bg=Color.FromArgb(13,20,35);
+    private static readonly Color PanelColor=Color.FromArgb(23,34,54);
+    private static readonly Color Blue=Color.FromArgb(38,70,108);
+    private readonly Label licenseLabel=new() { Text="Lisans kontrol ediliyor...", Dock=DockStyle.Fill, TextAlign=ContentAlignment.MiddleCenter, ForeColor=Color.LightGreen };
+    private readonly System.Windows.Forms.Timer licenseTimer=new() { Interval=600000 };
+    private readonly System.Windows.Forms.Timer licenseDisplayTimer=new() { Interval=60000 };
+    private readonly System.Windows.Forms.Timer emergencyTimer=new() { Interval=70 };
+    private string savedLicenseCode="";
+    private bool licenseCheckRunning, lifetimeLicense, licenseBlocked, licenseInitialized, busy, selectionCancelled, closing;
     private DateTimeOffset? licenseExpiresAt;
-    private bool lifetimeLicense;
-    private bool licenseBlocked = false;
-
-private readonly System.Windows.Forms.Timer licenseDisplayTimer = new()
-{
-    Interval = 60000
-};
-
-    private readonly Button[] chooseBaitButtons = Enumerable.Range(0, 5)
-    .Select(i => new Button
+    private readonly ClientState first,second;
+    private readonly Button start=MakeButton("BAŞLAT",Color.FromArgb(25,155,92));
+    private readonly Button stop=MakeButton("DURDUR",Color.FromArgb(180,48,62));
+    private readonly CheckBox useSecond=new() { Text="Client 2 aktif",Checked=true,AutoSize=true,ForeColor=Color.White };
+    private readonly Label hint=new() { Text="1. Pencereleri seç  •  2. Yemleri seç  •  3. Başlat",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter,ForeColor=Color.LightSkyBlue };
+    private bool Running=>first.cancellation!=null || second.cancellation!=null;
+    private bool CanConfigure=>licenseInitialized && !licenseBlocked && !busy && !Running && !closing;
+    private static Button MakeButton(string text,Color color)
     {
-        Text = i == 0 ? "Ana Yem Seç" : $"Yedek Yem {i} Seç",
-        Width = 150,
-        Height = 34
-    }).ToArray();
-    private readonly Label[] baitCoordinateLabels = Enumerable.Range(0, 5)
-    .Select(i => new Label
-    {
-        Text = "Koordinat: Seçilmedi",
-        AutoSize = true,
-        ForeColor = Color.DimGray,
-        Font = new Font("Segoe UI", 9)
-    }).ToArray();
-   private readonly Label[] baitStatusLabels = Enumerable.Range(0, 5)
-    .Select(i => new Label
-    {
-        Text = "○ SEÇİLMEDİ",
-        AutoSize = true,
-        ForeColor = Color.Gray,
-        Font = new Font("Segoe UI", 8, FontStyle.Bold)
-    }).ToArray();
-    private readonly Button start = new()
-{
-    Text = "▶  BAŞLAT",
-    Width = 190,
-    Height = 55,
-    BackColor = Color.FromArgb(25, 160, 95),
-    ForeColor = Color.White,
-    FlatStyle = FlatStyle.Flat,
-    Font = new Font("Segoe UI", 12, FontStyle.Bold),
-    Cursor = Cursors.Hand
-};
-
-private readonly Button stop = new()
-{
-    Text = "■  DURDUR",
-    Width = 190,
-    Height = 55,
-    BackColor = Color.FromArgb(190, 45, 55),
-    ForeColor = Color.White,
-    FlatStyle = FlatStyle.Flat,
-    Font = new Font("Segoe UI", 12, FontStyle.Bold),
-    Cursor = Cursors.Hand,
-    Enabled = false
-};
-private void StyleActionButtons()
-{
-    start.FlatAppearance.BorderSize = 2;
-    start.FlatAppearance.BorderColor = Color.LimeGreen;
-    start.FlatAppearance.MouseOverBackColor = Color.FromArgb(35, 190, 115);
-
-    stop.FlatAppearance.BorderSize = 2;
-    stop.FlatAppearance.BorderColor = Color.Crimson;
-    stop.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 65, 75);
-}
-    private readonly Label baitLabel = new() { Text = "Yem konumu: seçilmedi", AutoSize = true };
-    private readonly Label status = new() { Text = "Hazır", AutoSize = true, ForeColor = Color.DarkBlue };
-    private readonly Label baitCounterLabel = new()
-{
-    Text = "Aktif yem: Ana Yem | Kullanım: 0 / 200",
-    AutoSize = true,
-    ForeColor = Color.DarkGreen
-};
-    private readonly NumericUpDown timeout = new() { Minimum = 10, Maximum = 180, Value = 45, Width = 70 };
-    private readonly NumericUpDown threshold = new() { Minimum = 10, Maximum = 98, Value = 20, Width = 70 };
-    private readonly TextBox gameWindowTitle = new()
-{
-    Width = 400,
-    Height = 32,
-    Text = "",
-    PlaceholderText = "Metin2 pencere adını buraya yaz"
-};
-    private readonly Point?[] baitPoints = new Point?[5];
-    private readonly Mat?[] baitReferences = new Mat?[5];
-    private readonly string settingsPath;
-    private readonly int clientNo;
-    private MainForm? secondClient;
-    private readonly MainForm? primaryClient;
-    private bool dualStarting;
-    private void ShowPanel()
-    {
-        if(IsDisposed) return;
-        if(!Visible) Show();
-        if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
-        Activate();
-        BringToFront();
+        var b=new Button { Text=text,BackColor=color,ForeColor=Color.White,FlatStyle=FlatStyle.Flat,
+            Height=38,Width=180,Font=new Font("Segoe UI",10,FontStyle.Bold),Cursor=Cursors.Hand };
+        b.FlatAppearance.BorderSize=0;
+        return b;
     }
-    private MainForm? OpenSecond()
+    private static Label MakeLabel(string text,int height=26)
+        => new() { Text=text,Height=height,Width=320,ForeColor=Color.White,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true };
+    public MainForm()
     {
-        if(clientNo!=1 || licenseBlocked || IsDisposed) return null;
-        if(secondClient==null || secondClient.IsDisposed)
+        Text="METİN2 | FISHING BOT DUAL V2.0";
+        BackColor=Bg; ForeColor=Color.White;
+        StartPosition=FormStartPosition.CenterScreen;
+        Size=new Size(850,560); MinimumSize=new Size(700,470);
+        Font=new Font("Segoe UI",10);
+        first=new ClientState(this,1);
+        second=new ClientState(this,2);
+        var root=new TableLayoutPanel { Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new Padding(12),BackColor=Bg };
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,40));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,32));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,60));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,30));
+        var title=new Label { Text="METİN2 BALIK BOTU  |  DUAL V2.0",Dock=DockStyle.Fill,ForeColor=Color.DeepSkyBlue,Font=new Font("Segoe UI",17,FontStyle.Bold),TextAlign=ContentAlignment.MiddleCenter };
+        root.Controls.Add(title,0,0); root.Controls.Add(hint,0,1);
+        var tabs=new TabControl { Dock=DockStyle.Fill };
+        var main=new TabPage("GENEL") { BackColor=Bg };
+        var advanced=new TabPage("GELİŞMİŞ AYARLAR") { BackColor=Bg };
+        TableLayoutPanel Columns()
         {
-            secondClient=new MainForm(2,this);
-            var area=Screen.FromControl(this).WorkingArea;
-            secondClient.StartPosition=FormStartPosition.Manual;
-            int x=Right+8;
-            if(x+secondClient.Width>area.Right)
-                x=Left-secondClient.Width-8;
-            if(x<area.Left)
-                x=Math.Min(area.Right-secondClient.Width,Left+80);
-            secondClient.Location=new Point(Math.Max(area.Left,x),
-                Math.Max(area.Top,Math.Min(Top+30,area.Bottom-secondClient.Height)));
+            var p=new TableLayoutPanel { Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Padding=new Padding(8),BackColor=Bg };
+            p.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
+            p.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
+            p.RowStyles.Add(new RowStyle(SizeType.Percent,100)); return p;
         }
-        secondClient.ShowPanel();
-        return secondClient;
+        var cards=Columns(); cards.Controls.Add(first.BuildCard(false),0,0); cards.Controls.Add(second.BuildCard(false),1,0);
+        var options=Columns(); options.Controls.Add(first.BuildCard(true),0,0); options.Controls.Add(second.BuildCard(true),1,0);
+        main.Controls.Add(cards); advanced.Controls.Add(options);
+        tabs.TabPages.Add(main); tabs.TabPages.Add(advanced); root.Controls.Add(tabs,0,2);
+        var buttons=new FlowLayoutPanel { Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Padding=new Padding(8,4,0,0),BackColor=Bg };
+        start.Width=220; stop.Width=180;
+        buttons.Controls.Add(start); buttons.Controls.Add(stop); buttons.Controls.Add(useSecond);
+        useSecond.Margin=new Padding(16,14,0,0);
+        root.Controls.Add(buttons,0,3); root.Controls.Add(licenseLabel,0,4); Controls.Add(root);
+        start.Click+=async (_,_)=>await StartAllAsync();
+        stop.Click+=(_,_)=>StopAll();
+        useSecond.CheckedChanged+=(_,_)=>RefreshControls();
+        KeyPreview=true; KeyDown+=(_,e)=>{ if(e.KeyCode==Keys.F8) StopAll(); };
+        emergencyTimer.Tick+=(_,_)=>{ if((Running||busy)&&DualWindow.Emergency) StopAll(); };
+        emergencyTimer.Start();
+        Shown+=async (_,_)=>{
+            try { savedLicenseCode=LicenseService.LoadSavedLicense(); }
+            catch { BlockLicense("LİSANS DOSYASI OKUNAMADI"); return; }
+            await CheckLicenseAsync();
+            if(!IsDisposed && !licenseBlocked)
+            {
+                licenseInitialized=true; licenseTimer.Start(); licenseDisplayTimer.Start(); RefreshControls();
+            }
+        };
+        licenseTimer.Tick+=async (_,_)=>await CheckLicenseAsync();
+        licenseDisplayTimer.Tick+=(_,_)=>UpdateLicenseDisplay();
+        FormClosing+=(_,_)=>{
+            closing=true; StopAll();
+            licenseTimer.Stop(); licenseDisplayTimer.Stop(); emergencyTimer.Stop();
+            first.DisposePreview(); second.DisposePreview();
+        };
+        RefreshControls();
     }
-    private string? DualSetupError()
+    private void RefreshControls()
     {
-        if(licenseBlocked) return "Lisans gecersiz.";
-        if(cancellation!=null) return "Client zaten calisiyor; once durdurun.";
-        if(configuring) return "Koordinat secimi devam ediyor.";
-        if(!baitPoints.Any(p=>p.HasValue)) return "En az bir yem secin.";
-        if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize ||
-            DualWindow.ProcessId(gameHandle)!=gamePid) return "Oyun penceresini yeniden secin.";
-        if(!b.Contains(new Rectangle(b.X+fishOrigin.X,b.Y+fishOrigin.Y,100,100)))
-            return "Balik algilama alanini yeniden secin.";
-        return null;
+        if(closing || IsDisposed || Disposing) return;
+        start.Enabled=CanConfigure; stop.Enabled=Running||busy;
+        useSecond.Enabled=CanConfigure;
+        first.SetControls(CanConfigure);
+        second.SetControls(CanConfigure && useSecond.Checked);
+        if(licenseBlocked) hint.Text="Lisans geçersiz.";
     }
-    private async Task StartBothAsync()
+    private void StopAll()
     {
-        if(clientNo!=1 || dualStarting || IsDisposed || licenseBlocked || fishSelectionActive) return;
-        var other=secondClient;
-        if(other==null || other.IsDisposed)
+        selectionCancelled=true;
+        first.Stop(); second.Stop();
+        RefreshControls();
+    }
+    private async Task SelectAsync(ClientState client,int kind,int index=0)
+    {
+        if(!CanConfigure || (client==second&&!useSecond.Checked)) return;
+        if(kind!=0 && !client.ValidWindow())
         {
-            OpenSecond();
-            MessageBox.Show("Once CLIENT 2 pencere, yem ve balik alanini ayarlayin.");
-            return;
+            client.status.Text="Önce oyun penceresini seç."; return;
         }
-        string? e1=DualSetupError(),e2=other.DualSetupError();
-        if(e1!=null || e2!=null || gameHandle==other.gameHandle)
-        {
-            MessageBox.Show(e1!=null?"CLIENT 1: "+e1:e2!=null?"CLIENT 2: "+e2:
-                "Iki farkli oyun penceresi secilmeli.");
-            return;
-        }
-        dualStarting=true; other.dualStarting=true;
-        bool success=false;
+        busy=true; selectionCancelled=false; RefreshControls();
+        var previous=WindowState;
         try
         {
-            status.Text="Iki client baslatiliyor...";
-            other.status.Text="Iki client baslatiliyor...";
-            other.WindowState=FormWindowState.Minimized;
+            int seconds=kind==2?5:3;
+            client.status.Text=kind==0?"Fareyi oyun penceresine götür.":kind==1?"Fareyi yem kutusuna götür.":"Fareyi balık simgesi merkezine götür.";
+            hint.Text=$"{seconds} saniye içinde fareyi hedefe götür.";
+            if(kind!=0) DualWindow.BringForCalibration(client.gameHandle);
+            WindowState=FormWindowState.Minimized;
+            if(kind!=0) DualWindow.BringForCalibration(client.gameHandle);
+            await Task.Delay(seconds*1000);
+            if(selectionCancelled||closing||licenseBlocked||IsDisposed) return;
+            var p=Cursor.Position;
+            if(kind==0)
+            {
+                IntPtr h=DualWindow.At(p);
+                if(!DualWindow.CanSelect(h)||!DualWindow.TryBounds(h,out var b))
+                { client.status.Text="Geçerli oyun penceresi seçilmedi."; return; }
+                var other=client==first?second:first;
+                if(h==other.gameHandle) { client.status.Text="Bu pencere diğer client'a ait."; return; }
+                client.gameHandle=h; client.gamePid=DualWindow.ProcessId(h); client.gameSize=b.Size;
+                client.windowLabel.Text=DualWindow.Title(h)+$" | {b.Width}×{b.Height}";
+                client.status.Text="Pencere seçildi.";
+                ApplyAutomaticRoi();
+            }
+            else
+            {
+                if(!client.ValidWindow() || !DualWindow.TryBounds(client.gameHandle,out var b) || DualWindow.At(p)!=client.gameHandle)
+                { client.status.Text="Fare seçilen oyun penceresinde değil."; return; }
+                if(kind==1)
+                {
+                    client.baitPoints[index]=new Point(p.X-b.X,p.Y-b.Y);
+                    client.SaveBaitSettings(); client.RefreshBait();
+                    client.status.Text=index==0?"Ana yem kaydedildi.":$"Yedek yem {index} kaydedildi.";
+                }
+                else
+                {
+                    var roi=new Rectangle(p.X-50,p.Y-50,100,100);
+                    if(!DualWindow.Visible(client.gameHandle,roi))
+                    { client.status.Text="Balık alanı görünür ve pencere içinde olmalı."; return; }
+                    using var sample=new Bitmap(100,100);
+                    using(var g=Graphics.FromImage(sample)) g.CopyFromScreen(roi.Location,Point.Empty,sample.Size);
+                    if(!DualWindow.Visible(client.gameHandle,roi)) { client.status.Text="Alan kapandı; tekrar seç."; return; }
+                    client.fishOrigin=new Point(roi.X-b.X,roi.Y-b.Y); client.manualRoi=true;
+                    client.SaveRoi(); client.SetPreview(new Bitmap(sample)); client.UpdateRoiLabel();
+                    client.status.Text="Balık alanı kaydedildi.";
+                    ApplyAutomaticRoi();
+                }
+            }
+        }
+        catch(Exception ex) { if(!closing) client.status.Text="HATA: "+ex.Message; }
+        finally
+        {
+            busy=false;
+            if(!closing&&!IsDisposed)
+            {
+                WindowState=previous==FormWindowState.Minimized?FormWindowState.Normal:previous;
+                Activate(); hint.Text="1. Pencereleri seç  •  2. Yemleri seç  •  3. Başlat"; RefreshControls();
+            }
+        }
+    }
+    private void ApplyAutomaticRoi()
+    {
+        if(second.manualRoi) return;
+        second.fishOrigin=first.gameHandle!=IntPtr.Zero && first.gameSize==second.gameSize
+            ?first.fishOrigin:new Point(355,183);
+        second.UpdateRoiLabel();
+    }
+    private async Task StartAllAsync()
+    {
+        if(!CanConfigure) return;
+        ApplyAutomaticRoi();
+        var clients=useSecond.Checked?new[]{first,second}:new[]{first};
+        foreach(var c in clients)
+        {
+            string? error=c.SetupError();
+            if(error!=null) { c.status.Text=error; MessageBox.Show(this,$"CLIENT {c.clientNo}: {error}"); return; }
+        }
+        if(clients.Length==2 && first.gameHandle==second.gameHandle)
+        { MessageBox.Show(this,"İki farklı oyun penceresi seç."); return; }
+        busy=true; selectionCancelled=false; RefreshControls(); bool success=false;
+        try
+        {
             WindowState=FormWindowState.Minimized;
             await Task.Delay(500);
-            if(IsDisposed || other.IsDisposed || DualWindow.Emergency) return;
-            e1=DualSetupError(); e2=other.DualSetupError();
-            if(e1!=null || e2!=null)
+            if(selectionCancelled||closing||licenseBlocked||DualWindow.Emergency) return;
+            foreach(var c in clients)
             {
-                MessageBox.Show(e1!=null?"CLIENT 1: "+e1:"CLIENT 2: "+e2);
-                return;
+                if(!c.ValidWindow() || !DualWindow.TryBounds(c.gameHandle,out var b) ||
+                   !DualWindow.Visible(c.gameHandle,new Rectangle(b.X+c.fishOrigin.X,b.Y+c.fishOrigin.Y,100,100)))
+                { c.status.Text="Balık alanı kapalı. Oyunları yan yana aç."; return; }
+                foreach(var p in c.baitPoints.Where(p=>p.HasValue))
+                {
+                    var screenPoint=new Point(b.X+p!.Value.X,b.Y+p.Value.Y);
+                    if(!b.Contains(screenPoint)||DualWindow.At(screenPoint)!=c.gameHandle)
+                    { c.status.Text="Yem alanı kapalı veya yanlış konumda."; return; }
+                }
             }
-            if(!DualWindow.TryBounds(gameHandle,out var b1) ||
-               !DualWindow.TryBounds(other.gameHandle,out var b2) ||
-               !DualWindow.Visible(gameHandle,new Rectangle(b1.X+fishOrigin.X,b1.Y+fishOrigin.Y,100,100)) ||
-               !DualWindow.Visible(other.gameHandle,new Rectangle(b2.X+other.fishOrigin.X,b2.Y+other.fishOrigin.Y,100,100)))
-            {
-                MessageBox.Show("Iki oyun penceresi yan yana acik olmali. Balik alanlarinin uzeri kapanmamali.");
-                return;
-            }
-            StartBot();
-            if(cancellation==null) return;
-            other.StartBot();
-            success=other.cancellation!=null;
+            foreach(var c in clients) if(!c.Start()) return;
+            success=true;
         }
+        catch(Exception ex) { hint.Text="HATA: "+ex.Message; }
         finally
         {
-            dualStarting=false;
-            other.dualStarting=false;
-            if(!success && !IsDisposed)
+            busy=false;
+            if(!success)
             {
-                StopBot();
-                if(!other.IsDisposed) other.StopBot();
-                ShowPanel();
+                first.Stop(); second.Stop();
+                if(!closing&&!IsDisposed) { WindowState=FormWindowState.Normal; Activate(); }
             }
+            RefreshControls();
         }
     }
-    private IntPtr gameHandle;
-    private uint gamePid;
-    private System.Drawing.Size gameSize;
-    private Point fishOrigin = new(355,183);
-    private bool configuring;
-    private readonly System.Windows.Forms.Timer emergencyTimer = new() { Interval=100 };
-    private readonly Button selectWindow = new() { Text="Pencere sec (3 sn)", Width=400, Height=34 };
-    private readonly Button selectFish = new() { Text="Balik simgesi merkezini sec (5 sn)", Width=400, Height=34 };
-    private void Post(Action action)
-    {
-        if(IsDisposed || Disposing || !IsHandleCreated) return;
-        try { BeginInvoke(new Action(() => { if(!IsDisposed && !Disposing) action(); })); }
-        catch(InvalidOperationException) { }
-    }
-    private static bool fishSelectionActive;
-    private readonly Label calibrationStatus = new() { Text="Balik alani: 100 x 100", AutoSize=false, Width=400, Height=52, ForeColor=Color.LightSkyBlue };
-    private readonly PictureBox calibrationPreview = new() { Width=160, Height=160, SizeMode=PictureBoxSizeMode.Zoom, BackColor=Color.Black, BorderStyle=BorderStyle.FixedSingle };
-    private void CalibrationMessage(string message)
-    {
-        if(IsDisposed || Disposing) return;
-        status.Text=message;
-        calibrationStatus.Text=message;
-    }
-    private bool CanConfigure() => !licenseBlocked && cancellation==null && !configuring && !dualStarting && !fishSelectionActive && !DualWindow.AnyRunning;
-    private async Task PickWindowAsync()
-    {
-        if(!CanConfigure()) { MessageBox.Show("Once iki client'i de durdurun."); return; }
-        configuring=true;
-        try
-        {
-            status.Text="3 sn: fareyi oyun penceresine goturun.";
-            await Task.Delay(3000);
-            if(IsDisposed) return;
-            var h=DualWindow.At(Cursor.Position);
-            if(!DualWindow.CanSelect(h) || !DualWindow.TryBounds(h,out var b))
-                { status.Text="Gecerli oyun penceresi secilmedi."; return; }
-            gameHandle=h; gamePid=DualWindow.ProcessId(h); gameSize=b.Size;
-            gameWindowTitle.Text=DualWindow.Title(h)+" ["+h.ToInt64().ToString("X")+"]";
-            status.Text="Pencere secildi. Yemleri ve ROI'yi kontrol edin.";
-        }
-        finally { configuring=false; }
-    }
-    private async Task PickFishAsync()
-    {
-        if(!CanConfigure() || gameHandle==IntPtr.Zero) { MessageBox.Show("Iki client durmus olmali; once pencereyi secin."); return; }
-        var main=clientNo==1?this:primaryClient;
-        var panels=new[] { main, main?.secondClient, this }.Where(f=>f!=null && !f.IsDisposed).Distinct().ToArray();
-        var states=panels.Select(f=>(Form:f!,State:f!.WindowState)).ToArray();
-        configuring=true;
-        fishSelectionActive=true;
-        try
-        {
-            if(!DualWindow.TryBounds(gameHandle,out var before) || before.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
-            {
-                CalibrationMessage("Oyun penceresini yeniden secin.");
-                return;
-            }
-            CalibrationMessage("5 saniye: fareyi balik simgesinin merkezine goturun.");
-            DualWindow.BringForCalibration(gameHandle);
-            foreach(var f in states) f.Form.WindowState=FormWindowState.Minimized;
-            DualWindow.BringForCalibration(gameHandle);
-            await Task.Delay(5000);
-            if(IsDisposed || Disposing || licenseBlocked) return;
-            var p=Cursor.Position;
-            if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize ||
-                DualWindow.ProcessId(gameHandle)!=gamePid || DualWindow.At(p)!=gameHandle)
-            {
-                CalibrationMessage("Secim basarisiz: fare secilen oyun penceresinde olmali.");
-                return;
-            }
-            var roi=new Rectangle(p.X-50,p.Y-50,100,100);
-            if(!DualWindow.Visible(gameHandle,roi))
-            {
-                CalibrationMessage("100x100 alan oyun penceresi icinde ve gorunur olmali.");
-                return;
-            }
-            using var sample=new Bitmap(100,100);
-            using(var g=Graphics.FromImage(sample)) g.CopyFromScreen(roi.Location,Point.Empty,sample.Size);
-            if(!DualWindow.Visible(gameHandle,roi))
-            {
-                CalibrationMessage("Goruntu kapandi. Tekrar secin.");
-                return;
-            }
-            var newOrigin=new Point(roi.X-b.X,roi.Y-b.Y);
-            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
-            File.WriteAllText(settingsPath+".roi",$"{newOrigin.X},{newOrigin.Y}");
-            fishOrigin=newOrigin;
-            var oldPreview=calibrationPreview.Image;
-            calibrationPreview.Image=new Bitmap(sample);
-            oldPreview?.Dispose();
-            CalibrationMessage($"Balik alani kaydedildi: X={fishOrigin.X} Y={fishOrigin.Y} (100x100)");
-        }
-        catch(Exception ex) { CalibrationMessage("Secim hatasi: "+ex.Message); }
-        finally
-        {
-            try
-            {
-                foreach(var f in states) if(!f.Form.IsDisposed && !f.Form.Disposing) f.Form.WindowState=f.State;
-                if(!IsDisposed && !Disposing) ShowPanel();
-            }
-            finally { configuring=false; fishSelectionActive=false; }
-        }
-    }
-    private int currentBaitIndex = 0;
-    private int[] baitUseCounts = new int[5];
-    private CancellationTokenSource? cancellation;
-    private readonly List<Mat> templates = new();
-
-    public MainForm(int clientNo=1, MainForm? primaryClient=null)
-    {
-        this.clientNo=clientNo;
-        this.primaryClient=primaryClient;
-        settingsPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "Metin2BalikBot",$"dual-v1-client-{clientNo}-bait.json");
-        try
-        {
-            var xy=File.ReadAllText(settingsPath+".roi").Split(',');
-            if(xy.Length==2 && int.TryParse(xy[0],out int x) && int.TryParse(xy[1],out int y)) fishOrigin=new Point(x,y);
-        }
-        catch(IOException) { }
-        catch(UnauthorizedAccessException) { }
-    StyleActionButtons();
-        Text = $"METIN2 FISHING DUAL | CLIENT {clientNo}";
-        BackColor = Color.FromArgb(13, 20, 35);
-        StartPosition = FormStartPosition.CenterScreen;
-        Size = new System.Drawing.Size(500, 720);
-MinimumSize = new System.Drawing.Size(500, 600);
-ForeColor = Color.White;
-        LoadBaitSettings();
-        baitLabel.Text = "Ana yem: " +
-    (baitPoints[0]?.ToString() ?? "Seçilmedi") +
-    " | Yedek: " +
-    string.Join(", ", baitPoints.Skip(1).Select(p => p?.ToString() ?? "Seçilmedi"));
-        FormBorderStyle = FormBorderStyle.Sizable;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-
-        var title = new Label { Text = "METİN2 BALIK BOTU", Font = new Font("Segoe UI", 15, FontStyle.Bold), AutoSize = true };
-        var subtitle = new Label { Text = "", AutoSize = true };
-        var timeoutLabel = new Label { Text = "Balık bekleme süresi (sn):", AutoSize = true };
-        var thresholdLabel = new Label { Text = "Simge algılama hassasiyeti (%):", AutoSize = true };
-        var tabs = new TabControl
-{
-    Dock = DockStyle.Fill
-};
-tabs.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-tabs.ItemSize = new System.Drawing.Size(145, 42);
-tabs.Padding = new Point(18, 7);
-tabs.SizeMode = TabSizeMode.Fixed;
-tabs.Appearance = TabAppearance.FlatButtons;
-tabs.HotTrack = true;
-tabs.DrawMode = TabDrawMode.OwnerDrawFixed;
-
-tabs.DrawItem += (sender, e) =>
-{
-    bool selected = e.Index == tabs.SelectedIndex;
-
-    using var brush = new SolidBrush(
-        selected
-            ? Color.FromArgb(0, 110, 180)
-            : Color.FromArgb(25, 35, 55)
-    );
-     e.Graphics.FillRectangle(brush, e.Bounds);
-
-    TextRenderer.DrawText(
-        e.Graphics,
-        tabs.TabPages[e.Index].Text,
-        tabs.Font,
-        e.Bounds,
-        Color.White,
-        TextFormatFlags.HorizontalCenter |
-        TextFormatFlags.VerticalCenter
-    );
-};
-
-tabs.SelectedIndexChanged += (sender, e) =>
-{
-    tabs.Invalidate();
-};
-var generalTab = new TabPage("🏠 GENEL");
-var baitTab = new TabPage("🎣 YEM AYARLARI");
-var settingsTab = new TabPage("⚙ AYARLAR");
-
-generalTab.ForeColor = Color.White;
-baitTab.ForeColor = Color.White;
-settingsTab.ForeColor = Color.White;
-
-tabs.TabPages.Add(generalTab);
-tabs.TabPages.Add(baitTab);
-tabs.TabPages.Add(settingsTab);
-generalTab.BackColor = Color.FromArgb(13, 20, 35);
-baitTab.BackColor = Color.FromArgb(13, 20, 35);
-settingsTab.BackColor = Color.FromArgb(13, 20, 35);
-generalTab.Padding = new Padding(12);
-baitTab.Padding = new Padding(12);
-settingsTab.Padding = new Padding(12);
-       var controls = new FlowLayoutPanel
-{
-    Dock = DockStyle.Fill,
-    BackColor = Color.FromArgb(13, 20, 35),
-    FlowDirection = FlowDirection.TopDown,
-    Padding = new Padding(16),
-    WrapContents = false
-};
-title.ForeColor = Color.DeepSkyBlue;
-title.BackColor = Color.FromArgb(13, 20, 35);
-title.Font = new Font("Segoe UI", 24, FontStyle.Bold);
-title.Margin = new Padding(5, 10, 5, 8);
-
-subtitle.ForeColor = Color.LightGray;
-subtitle.Margin = new Padding(5, 0, 5, 12);
-subtitle.Font = new Font("Segoe UI", 11, FontStyle.Regular);
-subtitle.ForeColor = Color.Silver;
-
-baitCounterLabel.ForeColor = Color.LightSkyBlue;
-baitCounterLabel.Font = new Font("Segoe UI", 11, FontStyle.Bold);
-baitCounterLabel.BackColor = Color.FromArgb(20, 65, 100);
-baitCounterLabel.Padding = new Padding(8);
-baitCounterLabel.BorderStyle = BorderStyle.FixedSingle;
-baitCounterLabel.TextAlign = ContentAlignment.MiddleCenter;
-baitCounterLabel.MinimumSize = new System.Drawing.Size(220, 38);
-baitCounterLabel.Cursor = Cursors.Hand;
-baitCounterLabel.AutoSize = true;
-baitCounterLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-controls.Controls.Add(title);
-controls.Controls.Add(subtitle);
-controls.Controls.Add(baitCounterLabel);
-var windowTitleLabel = new Label
-{
-    Text = "Metin2 Oyun Penceresi Adı:",
-    AutoSize = true,
-    ForeColor = Color.White,
-    Font = new Font("Segoe UI", 10, FontStyle.Bold),
-    Margin = new Padding(5, 12, 5, 5)
-};
-
-gameWindowTitle.Margin = new Padding(5, 3, 5, 8);
-gameWindowTitle.BackColor = Color.FromArgb(25, 35, 55);
-gameWindowTitle.ForeColor = Color.White;
-
-controls.Controls.Add(windowTitleLabel);
-gameWindowTitle.ReadOnly=true;
-controls.AutoScroll=true;
-controls.Controls.Add(gameWindowTitle);
-controls.Controls.Add(selectWindow);
-selectWindow.Click += async (_,_) => await PickWindowAsync();
-
-var statusPanel = new Panel
-{
-    Width = 430,
-    BorderStyle = BorderStyle.None,
-    Height = 55,
-    BackColor = Color.FromArgb(15, 55, 85),
-    Padding = new Padding(12),
-    Margin = new Padding(5, 15, 5, 15)
-};
-
-statusPanel.BackColor = Color.FromArgb(0, 110, 180);
-
-statusPanel.Paint += (sender, e) =>
-{
-    e.Graphics.SmoothingMode =
-        System.Drawing.Drawing2D.SmoothingMode.None;
-
-    using var pen = new Pen(Color.FromArgb(57, 255, 20), 5);
-
-    e.Graphics.DrawRectangle(
-        pen,
-        3,
-        3,
-        statusPanel.Width - 6,
-        statusPanel.Height - 6
-    );
-};
-
-status.Font = new Font("Segoe UI", 13, FontStyle.Bold);
-status.ForeColor = Color.LimeGreen;
-status.BackColor = Color.Transparent;
-status.BorderStyle = BorderStyle.None;
-status.Dock = DockStyle.Fill;
-status.TextAlign = ContentAlignment.MiddleCenter;
-
-statusPanel.Controls.Add(status);
-controls.Controls.Add(statusPanel);
-
-var buttons = new FlowLayoutPanel
-{
-    AutoSize = true,
-    BackColor = Color.FromArgb(13, 20, 35),
-    Padding = new Padding(12),
-    Margin = new Padding(5, 10, 5, 10)
-};
-buttons.FlowDirection = FlowDirection.LeftToRight;
-buttons.WrapContents = false;
-buttons.Controls.Add(start);
-buttons.Controls.Add(stop);
-start.Margin = new Padding(8);
-stop.Margin = new Padding(8);
-buttons.Padding = new Padding(10);
-buttons.Margin = new Padding(5, 15, 5, 15);
-controls.Controls.Add(buttons);
-var hotkeyLabel = new Label
-{
-    Text = "Durdur: F8 | Acil durdurma: fareyi sol üst köşeye götür",
-    Font = new Font("Segoe UI", 9, FontStyle.Bold),
-    ForeColor = Color.LightSkyBlue,
-    BackColor = Color.FromArgb(0, 110, 180),
-    Padding = new Padding(8),
-    Margin = new Padding(5, 12, 5, 5),
-    AutoSize = true
-};
-
-hotkeyLabel.Paint += (sender, e) =>
-{
-    using var pen = new Pen(Color.DeepSkyBlue, 2);
-    e.Graphics.DrawRectangle(
-        pen,
-        0,
-        0,
-        hotkeyLabel.Width - 1,
-        hotkeyLabel.Height - 1
-    );
-};
-
-var bottomPanel = new Panel
-{
-    Dock = DockStyle.Bottom,
-    Height = 70,
-    BackColor = Color.FromArgb(13, 20, 35)
-};
-
-licenseLabel.Dock = DockStyle.None;
-licenseLabel.Location = new Point(10, 3);
-licenseLabel.Width = 470;
-
-hotkeyLabel.Dock = DockStyle.None;
-hotkeyLabel.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
-hotkeyLabel.Location = new Point(16, 34);
-
-bottomPanel.Controls.Add(licenseLabel);
-bottomPanel.Controls.Add(hotkeyLabel);
-
-controls.Dock = DockStyle.Fill;
-
-generalTab.Controls.Add(controls);
-generalTab.Controls.Add(bottomPanel);
-status.Text = "● BOT HAZIR";
-status.ForeColor = Color.LightSkyBlue;
-statusPanel.BackColor = Color.FromArgb(25, 45, 75);
-
-// YEM AYARLARI SEKME
-var baitControls = new FlowLayoutPanel
-{
-    Dock = DockStyle.Fill,
-    FlowDirection = FlowDirection.TopDown,
-    Padding = new Padding(16),
-    WrapContents = false
-};
-
-for (int i = 0; i < chooseBaitButtons.Length; i++)
-{
-  var baitCard = new Panel
-{
-    Width = 420,
-    Height = 90,
-    BackColor = Color.FromArgb(18, 28, 48),
-    BorderStyle = BorderStyle.FixedSingle,
-    Padding = new Padding(10),
-    Margin = new Padding(6)
-};
-
-baitCard.Paint += (sender, e) =>
-{
-    using var pen = new Pen(Color.FromArgb(0, 170, 255), 2);
-    e.Graphics.DrawRectangle(
-        pen,
-        0,
-        0,
-        baitCard.Width - 1,
-        baitCard.Height - 1
-    );
-};
-chooseBaitButtons[i].BackColor = Color.FromArgb(35, 65, 100);
-chooseBaitButtons[i].ForeColor = Color.White;
-chooseBaitButtons[i].FlatStyle = FlatStyle.Flat;
-chooseBaitButtons[i].Font = new Font("Segoe UI Semibold", 9, FontStyle.Bold);
-chooseBaitButtons[i].FlatAppearance.BorderColor = Color.DeepSkyBlue;
-chooseBaitButtons[i].FlatAppearance.BorderSize = 1;
-chooseBaitButtons[i].FlatAppearance.BorderSize = 2;
-chooseBaitButtons[i].FlatAppearance.BorderColor = Color.DeepSkyBlue;
-chooseBaitButtons[i].FlatAppearance.MouseOverBackColor =
-    Color.FromArgb(25, 120, 180);
-
-chooseBaitButtons[i].FlatAppearance.MouseDownBackColor =
-    Color.FromArgb(15, 85, 135);
-chooseBaitButtons[i].Cursor = Cursors.Hand;
-var baitTitle = new Label
-{
-    Text = i == 0 ? "ANA YEM" : $"YEDEK YEM {i}",
-    ForeColor = Color.DeepSkyBlue,
-    Font = new Font("Segoe UI", 9, FontStyle.Bold),
-    AutoSize = true,
-    Location = new Point(10, 5)
-};
-
-baitCard.Controls.Add(baitTitle);
-chooseBaitButtons[i].Location = new Point(10, 28);
-chooseBaitButtons[i].Width = 145;
-chooseBaitButtons[i].Height = 38;
-    baitCard.Controls.Add(chooseBaitButtons[i]);
-
-    baitCoordinateLabels[i].Location = new Point(165, 10);
-    baitCoordinateLabels[i].ForeColor = Color.LightSkyBlue;
-    baitCoordinateLabels[i].BackColor = Color.FromArgb(18, 28, 48);
-baitCoordinateLabels[i].Font = new Font("Consolas", 9, FontStyle.Bold);
-baitCoordinateLabels[i].Font = new Font("Segoe UI", 9, FontStyle.Bold);
-    baitCard.Controls.Add(baitCoordinateLabels[i]);
-   baitStatusLabels[i].Text = baitPoints[i].HasValue ? "● SEÇİLDİ" : "○ SEÇİLMEDİ";
-   baitStatusLabels[i].Font = new Font("Segoe UI", 9, FontStyle.Bold);
-baitStatusLabels[i].BackColor = Color.FromArgb(18, 28, 48);
-baitStatusLabels[i].ForeColor = baitPoints[i].HasValue ? Color.LightGreen : Color.Gray;
-baitStatusLabels[i].Location = new Point(165, 40);
-
-baitCard.Controls.Add(baitStatusLabels[i]);
-
-    baitControls.Controls.Add(baitCard);
-}
-baitLabel.ForeColor = Color.DeepSkyBlue;
-baitLabel.BackColor = Color.FromArgb(18, 28, 48);
-baitLabel.Font = new Font("Segoe UI", 9, FontStyle.Bold);
-baitLabel.Padding = new Padding(8);
-baitLabel.AutoSize = true;
-baitControls.Controls.Add(baitLabel);
-baitTab.Controls.Add(baitControls);
-
-// AYARLAR SEKME
-var settingsControls = new FlowLayoutPanel
-{
-    Dock = DockStyle.Fill,
-    BackColor = Color.FromArgb(13, 20, 35),
-    FlowDirection = FlowDirection.TopDown,
-    Padding = new Padding(16),
-    WrapContents = false
-};
-timeoutLabel.ForeColor = Color.White;
-thresholdLabel.ForeColor = Color.White;
-
-timeoutLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-thresholdLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-timeout.BackColor = Color.FromArgb(25, 40, 65);
-timeout.ForeColor = Color.White;
-timeout.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-
-threshold.BackColor = Color.FromArgb(25, 40, 65);
-threshold.ForeColor = Color.White;
-threshold.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-settingsControls.Controls.Add(timeoutLabel);
-settingsControls.Controls.Add(timeout);
-settingsControls.Controls.Add(thresholdLabel);
-settingsControls.Controls.Add(threshold);
-settingsControls.Controls.Add(selectFish);
-settingsControls.Controls.Add(calibrationStatus);
-settingsControls.Controls.Add(calibrationPreview);
-settingsControls.AutoScroll=true;
-selectFish.Click += async (_,_) => await PickFishAsync();
-if(clientNo==1)
-{
-    var openSecond=new Button { Text="CLIENT 2 panelini ac", Width=400, Height=40 };
-    settingsControls.Controls.Add(openSecond);
-    openSecond.Click += (_,_) => OpenSecond();
-}
-emergencyTimer.Tick += (_,_) => { if(cancellation!=null && DualWindow.Emergency) StopBot(); };
-emergencyTimer.Start();
-
-settingsTab.Controls.Add(settingsControls);
-
-Controls.Add(tabs);
-var nav=new FlowLayoutPanel
-{
-    Dock=DockStyle.Top, Height=76, Padding=new Padding(6),
-    WrapContents=true, BackColor=Color.FromArgb(25,35,55)
-};
-var switchPanel=new Button
-{
-    Text=clientNo==1?"CLIENT 2 >":"< CLIENT 1",
-    Width=150, Height=29, ForeColor=Color.White, BackColor=Color.FromArgb(35,65,100),
-    FlatStyle=FlatStyle.Flat
-};
-switchPanel.Click+=(_,_)=>{ if(clientNo==1) OpenSecond(); else primaryClient?.ShowPanel(); };
-var startBoth=new Button
-{
-    Text="IKI CLIENT BASLAT", Width=170, Height=29, ForeColor=Color.White,
-    BackColor=Color.FromArgb(25,160,95), FlatStyle=FlatStyle.Flat
-};
-startBoth.Click+=async (_,_)=>{ if(clientNo==1) await StartBothAsync(); else if(primaryClient!=null) await primaryClient.StartBothAsync(); };
-var stopBoth=new Button
-{
-    Text="IKI CLIENT DURDUR", Width=170, Height=29, ForeColor=Color.White,
-    BackColor=Color.FromArgb(190,45,55), FlatStyle=FlatStyle.Flat
-};
-stopBoth.Click+=(_,_)=>{
-    var main=clientNo==1?this:primaryClient;
-    main?.StopBot(); main?.secondClient?.StopBot();
-};
-nav.Controls.Add(switchPanel);
-nav.Controls.Add(startBoth);
-nav.Controls.Add(stopBoth);
-Controls.Add(nav);
-
-        for (int i = 0; i < chooseBaitButtons.Length; i++)
-{
-
-    int index = i;
-
-    chooseBaitButtons[i].Click += async (_, _) =>
-    {
-        if(!CanConfigure() || gameHandle==IntPtr.Zero) { MessageBox.Show("Iki client'i durdurup once oyun penceresini secin."); return; }
-        configuring=true;
-        try
-        {
-            status.Text = "3 saniye icinde yem kutusunun ortasina fareyi getir...";
-            await Task.Delay(3000);
-            if(IsDisposed) return;
-            var p=Cursor.Position;
-            if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize || DualWindow.At(p)!=gameHandle)
-                { status.Text="Yem bu oyun penceresinde degil."; return; }
-            baitPoints[index] = new Point(p.X-b.X,p.Y-b.Y);
-        }
-        finally { configuring=false; }
-        SaveBaitSettings();
-        baitCoordinateLabels[index].Text =
-    $"Koordinat: X={baitPoints[index]!.Value.X}, Y={baitPoints[index]!.Value.Y}";
-    baitStatusLabels[index].Text = "● SEÇİLDİ";
-baitStatusLabels[index].ForeColor = Color.LightGreen;
-
-        baitLabel.Text = "Ana yem: " +
-            (baitPoints[0]?.ToString() ?? "Seçilmedi") +
-            " | Yedek: " +
-            string.Join(", ", baitPoints.Skip(1).Select(p => p?.ToString() ?? "Seçilmedi"));
-
-        status.Text = $"{chooseBaitButtons[index].Text} konumu kaydedildi";
-    };
-}
-        start.Click += (_, _) => { if(!dualStarting) StartBot(); };
-        stop.Click += (_, _) => StopBot();
-        KeyPreview = true;
-        KeyDown += (_, e) => { if (e.KeyCode == Keys.F8) StopBot(); };
-           FormClosing += (_, _) =>
-        {
-            cancellation?.Cancel();
-
-            licenseTimer.Stop();
-            licenseDisplayTimer.Stop();
-
-            emergencyTimer.Stop();
-            calibrationPreview.Image?.Dispose();
-            secondClient?.Close();
-            if(cancellation==null)
-            {
-                foreach(var image in templates) image.Dispose();
-                templates.Clear();
-            }
-        };
-
-        Shown += async (_, _) =>
-        {
-            try
-            {
-                savedLicenseCode = LicenseService.LoadSavedLicense();
-            }
-            catch
-            {
-                BlockLicense("LİSANS DOSYASI OKUNAMADI");
-                return;
-            }
-
-            await CheckLicenseAsync();
-
-            if (!licenseBlocked)
-            {
-                licenseTimer.Start();
-                licenseDisplayTimer.Start();
-            }
-        };
-
-        licenseTimer.Tick += async (_, _) =>
-        {
-            await CheckLicenseAsync();
-        };
-
-        licenseDisplayTimer.Tick += (_, _) =>
-        {
-            UpdateLicenseDisplay();
-        };
-    }
-
     private async Task CheckLicenseAsync()
     {
         if (licenseCheckRunning || licenseBlocked || IsDisposed)
@@ -909,121 +328,191 @@ baitStatusLabels[index].ForeColor = Color.LightGreen;
             $"{remaining.Hours} SAAT {remaining.Minutes} DK";
     }
 
+
     private void BlockLicense(string message)
     {
-        if (licenseBlocked)
-            return;
-
-        licenseBlocked = true;
-
-        licenseTimer.Stop();
-        licenseDisplayTimer.Stop();
-
-        StopBot();
-        if(secondClient!=null && !secondClient.IsDisposed) secondClient.BlockLicense(message);
-
-        start.Enabled = false;
-
-        foreach (var button in chooseBaitButtons)
-            button.Enabled = false;
-
-        licenseLabel.Text = message;
-
-        status.Text = "● LİSANS GEÇERSİZ";
-        status.ForeColor = Color.OrangeRed;
-
-        MessageBox.Show(
-            this,
-            "Lisansınız geçerli değil veya kullanım süresi dolmuş.",
-            "Lisans Kontrolü",
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Warning);
+        if(licenseBlocked) return;
+        licenseBlocked=true;
+        licenseTimer.Stop(); licenseDisplayTimer.Stop(); StopAll();
+        licenseLabel.Text=message;
+        first.status.Text="Lisans geçersiz"; second.status.Text="Lisans geçersiz";
+        if(!closing&&!IsDisposed) MessageBox.Show(this,"Lisansınız geçerli değil veya kullanım süresi dolmuş.","Lisans Kontrolü",MessageBoxButtons.OK,MessageBoxIcon.Warning);
     }
-
-    private void SaveBaitSettings()
-{
-    Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
-
-    var data = baitPoints.Select(p => p.HasValue
-        ? new int[] { p.Value.X, p.Value.Y }
-        : null).ToArray();
-
-    File.WriteAllText(
-        settingsPath,
-        System.Text.Json.JsonSerializer.Serialize(data));
-}
-private void LoadBaitSettings()
-{
-    if (!File.Exists(settingsPath))
-        return;
-
-    try
-{
-    var data = System.Text.Json.JsonSerializer
-        .Deserialize<int[]?[]>(File.ReadAllText(settingsPath));
-
-    if (data == null || data.Length != baitPoints.Length)
-        return;
-
-    for (int i = 0; i < baitPoints.Length; i++)
+    private sealed class ClientState
     {
-        if (data[i] != null && data[i]!.Length >= 2)
+        private readonly MainForm owner;
+        public readonly int clientNo;
+        public IntPtr gameHandle;
+        public uint gamePid;
+        public Size gameSize;
+        public Point fishOrigin=new(355,183);
+        public bool manualRoi;
+        public readonly Point?[] baitPoints=new Point?[5];
+        private readonly string settingsPath,roiPath;
+        public CancellationTokenSource? cancellation;
+        private readonly List<Mat> templates=new();
+        private int currentBaitIndex;
+        private int[] baitUseCounts=new int[5];
+        public readonly Label status=MakeLabel("Hazır — pencere seç",52);
+        public readonly Label windowLabel=MakeLabel("Pencere seçilmedi",40);
+        private readonly Label baitCounterLabel=MakeLabel("Yem kullanımı: 0 / 200",30);
+        private readonly Label baitLabel=MakeLabel("Ana yem: seçilmedi",30);
+        private readonly Label roiLabel=MakeLabel("Balık alanı: otomatik",30);
+        private readonly Label advancedRoiLabel=MakeLabel("Balık alanı: otomatik",30);
+        private readonly NumericUpDown timeout=new() { Minimum=10,Maximum=180,Value=45,Width=80 };
+        private readonly NumericUpDown threshold=new() { Minimum=10,Maximum=98,Value=20,Width=80 };
+        private readonly Button pickWindow=MakeButton("1. PENCERE SEÇ",Blue);
+        private readonly Button[] chooseBaitButtons=Enumerable.Range(0,5).Select(i=>MakeButton(i==0?"2. ANA YEM SEÇ":$"Yedek yem {i} seç",Blue)).ToArray();
+        private readonly Button[] clearBaitButtons=Enumerable.Range(0,4).Select(_=>MakeButton("Sil",Blue)).ToArray();
+        private readonly Button pickFish=MakeButton("Balık alanını elle seç",Blue);
+        private readonly Button autoFish=MakeButton("Otomatik alana dön",Blue);
+        private readonly PictureBox preview=new() { Width=100,Height=100,SizeMode=PictureBoxSizeMode.Zoom,BackColor=Color.Black };
+        public ClientState(MainForm owner,int no)
         {
-            baitPoints[i] = new Point(data[i]![0], data[i]![1]);
-
-            baitCoordinateLabels[i].Text =
-                $"Koordinat: X={baitPoints[i]!.Value.X}, Y={baitPoints[i]!.Value.Y}";
+            this.owner=owner; clientNo=no;
+            settingsPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"Metin2BalikBot",$"dual-v1-client-{no}-bait.json");
+            roiPath=settingsPath+".v2.roi";
+            try
+            {
+                if(File.Exists(settingsPath))
+                {
+                    var data=System.Text.Json.JsonSerializer.Deserialize<int[]?[]>(File.ReadAllText(settingsPath));
+                    if(data?.Length==5) for(int i=0;i<5;i++)
+                        if(data[i] is { Length: >=2 } xy) baitPoints[i]=new Point(xy[0],xy[1]);
+                }
+                // Preserve the first client's previously calibrated area. Client 2 defaults to shared geometry.
+                string source=File.Exists(roiPath)?roiPath:no==1?settingsPath+".roi":"";
+                if(File.Exists(source))
+                {
+                    var xy=File.ReadAllText(source).Split(',');
+                    if(xy.Length==2&&int.TryParse(xy[0],out int x)&&int.TryParse(xy[1],out int y))
+                    { fishOrigin=new Point(x,y); manualRoi=true; }
+                }
+            }
+            catch(Exception ex) { status.Text="Ayar okunamadı: "+ex.Message; }
+            pickWindow.Click+=async (_,_)=>await owner.SelectAsync(this,0);
+            for(int i=0;i<5;i++)
+            {
+                int index=i;
+                chooseBaitButtons[i].Click+=async (_,_)=>await owner.SelectAsync(this,1,index);
+                if(i>0) clearBaitButtons[i-1].Click+=(_,_)=>{
+                    if(!owner.CanConfigure) return;
+                    try { baitPoints[index]=null; SaveBaitSettings(); RefreshBait(); }
+                    catch(Exception ex) { status.Text=ex.Message; }
+                };
+            }
+            pickFish.Click+=async (_,_)=>await owner.SelectAsync(this,2);
+            autoFish.Click+=(_,_)=>{
+                if(!owner.CanConfigure) return;
+                try
+                {
+                    // Explicit reset marker prevents importing legacy ROI again on restart.
+                    Directory.CreateDirectory(Path.GetDirectoryName(roiPath)!);
+                    File.WriteAllText(roiPath,"auto");
+                    manualRoi=false; fishOrigin=new Point(355,183); SetPreview(null);
+                    owner.ApplyAutomaticRoi(); UpdateRoiLabel();
+                }
+                catch(Exception ex) { status.Text=ex.Message; }
+            };
+            RefreshBait(); UpdateRoiLabel();
         }
-    }
-}
-catch
-{
-    MessageBox.Show("Yem konumları yüklenemedi.");
-}
-}
-   private void StartBot()
-{
-    if(licenseBlocked || cancellation!=null || configuring || fishSelectionActive) return;
-    if(!baitPoints.Any(p=>p.HasValue)) { MessageBox.Show("Once en az bir yem secin."); return; }
-    if(!DualWindow.TryBounds(gameHandle,out var bounds) || bounds.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
-        { MessageBox.Show("Once oyun penceresini yeniden secin."); return; }
-    var roi=new Rectangle(bounds.X+fishOrigin.X,bounds.Y+fishOrigin.Y,100,100);
-    if(!DualWindow.Visible(gameHandle,roi)) { MessageBox.Show("Balik alani kapali. Pencereleri yan yana acik birakin."); return; }
-    if(!DualWindow.Claim(gameHandle)) { MessageBox.Show("Bu oyun penceresi diger client tarafindan kullaniliyor."); return; }
-    try
-    {
-        foreach(var image in templates) image.Dispose();
-        templates.Clear();
-        for(int i=1;i<=6;i++)
+        public Control BuildCard(bool advanced)
         {
-            string path=Path.Combine(AppContext.BaseDirectory,$"balik{i}.png");
-            var image=Cv2.ImRead(path,ImreadModes.Color);
-            if(image.Empty()) { image.Dispose(); throw new IOException("Balik sablonu okunamadi: "+path); }
-            templates.Add(image);
+            var card=new FlowLayoutPanel { Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,BackColor=PanelColor,Padding=new Padding(12),Margin=new Padding(6) };
+            var heading=MakeLabel($"CLIENT {clientNo}",34); heading.Font=new Font("Segoe UI",15,FontStyle.Bold); heading.ForeColor=Color.DeepSkyBlue;
+            card.Controls.Add(heading);
+            if(!advanced)
+            {
+                card.Controls.Add(pickWindow); card.Controls.Add(windowLabel);
+                card.Controls.Add(chooseBaitButtons[0]); card.Controls.Add(baitLabel);
+                card.Controls.Add(roiLabel); card.Controls.Add(baitCounterLabel); card.Controls.Add(status);
+                status.ForeColor=Color.LightGreen;
+            }
+            else
+            {
+                card.Controls.Add(MakeLabel("Yedek yemler"));
+                for(int i=1;i<5;i++)
+                {
+                    var row=new FlowLayoutPanel { Width=300,Height=43,WrapContents=false };
+                    clearBaitButtons[i-1].Width=58;
+                    row.Controls.Add(chooseBaitButtons[i]); row.Controls.Add(clearBaitButtons[i-1]); card.Controls.Add(row);
+                }
+                card.Controls.Add(MakeLabel("Hassasiyet (%)")); card.Controls.Add(threshold);
+                card.Controls.Add(MakeLabel("Balık bekleme süresi (sn)")); card.Controls.Add(timeout);
+                card.Controls.Add(advancedRoiLabel); card.Controls.Add(pickFish); card.Controls.Add(autoFish); card.Controls.Add(preview);
+            }
+            return card;
         }
-        int waitSeconds=(int)timeout.Value;
-        double minScore=(double)threshold.Value/100.0;
-        currentBaitIndex=Array.FindIndex(baitPoints,p=>p.HasValue);
-        baitUseCounts=new int[5];
-        var cts=new CancellationTokenSource(); cancellation=cts;
-        start.Enabled=false; stop.Enabled=true; selectWindow.Enabled=false; selectFish.Enabled=false;
-        foreach(var button in chooseBaitButtons) button.Enabled=false;
-        status.Text="BOT CALISIYOR"; status.ForeColor=Color.LightGreen;
-        _=Task.Run(()=>BotLoop(cts,waitSeconds,minScore));
-    }
-    catch(Exception ex)
-    {
-        DualWindow.Release(gameHandle);
-        foreach(var image in templates) image.Dispose(); templates.Clear();
-        MessageBox.Show(ex.Message);
-    }
-}
-private void StopBot()
-{
-    cancellation?.Cancel();
-    stop.Enabled=false;
-    if(cancellation!=null) status.Text="Durduruluyor...";
-}
+        public void SetControls(bool enabled)
+        {
+            pickWindow.Enabled=enabled; pickFish.Enabled=enabled; autoFish.Enabled=enabled;
+            threshold.Enabled=enabled; timeout.Enabled=enabled;
+            foreach(var b in chooseBaitButtons) b.Enabled=enabled;
+            for(int i=0;i<4;i++) clearBaitButtons[i].Enabled=enabled&&baitPoints[i+1].HasValue;
+        }
+        public void RefreshBait()
+        {
+            baitLabel.Text=$"Ana yem: {(baitPoints[0].HasValue?"seçildi":"seçilmedi")} | Yedek: {baitPoints.Skip(1).Count(p=>p.HasValue)}/4";
+            for(int i=0;i<5;i++) chooseBaitButtons[i].Text=(i==0?"2. ANA YEM SEÇ":$"Yedek yem {i} seç")+(baitPoints[i].HasValue?" ✓":"");
+        }
+        public void UpdateRoiLabel()
+        {
+            roiLabel.Text=manualRoi?"Balık alanı: kayıtlı":"Balık alanı: otomatik";
+            advancedRoiLabel.Text=$"{roiLabel.Text} ({fishOrigin.X}, {fishOrigin.Y})";
+        }
+        public void SaveBaitSettings()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+            File.WriteAllText(settingsPath,System.Text.Json.JsonSerializer.Serialize(baitPoints.Select(p=>p.HasValue?new[]{p.Value.X,p.Value.Y}:null).ToArray()));
+        }
+        public void SaveRoi()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(roiPath)!);
+            File.WriteAllText(roiPath,$"{fishOrigin.X},{fishOrigin.Y}");
+        }
+        public void SetPreview(Image? image) { var old=preview.Image; preview.Image=image; old?.Dispose(); }
+        public void DisposePreview()=>SetPreview(null);
+        public bool ValidWindow()=>DualWindow.TryBounds(gameHandle,out var b)&&b.Size==gameSize&&DualWindow.ProcessId(gameHandle)==gamePid;
+        public string? SetupError()
+        {
+            if(!ValidWindow()) return "Oyun penceresini seç.";
+            if(!baitPoints.Any(p=>p.HasValue)) return "En az bir yem seç.";
+            if(!new Rectangle(0,0,gameSize.Width,gameSize.Height).Contains(new Rectangle(fishOrigin.X,fishOrigin.Y,100,100)))
+                return "Gelişmiş ayarlardan balık alanını seç.";
+            return null;
+        }
+        private void Post(Action action)
+        {
+            if(owner.closing||owner.IsDisposed||!owner.IsHandleCreated) return;
+            try { owner.BeginInvoke(new Action(()=>{if(!owner.closing&&!owner.IsDisposed) action();})); }
+            catch(InvalidOperationException) { }
+        }
+        public bool Start()
+        {
+            if(cancellation!=null || owner.licenseBlocked || !DualWindow.Claim(gameHandle)) { status.Text="Pencere zaten kullanılıyor."; return false; }
+            try
+            {
+                foreach(var image in templates) image.Dispose();
+                templates.Clear();
+                for(int i=1;i<=6;i++)
+                {
+                    var image=Cv2.ImRead(Path.Combine(AppContext.BaseDirectory,$"balik{i}.png"),ImreadModes.Color);
+                    if(image.Empty()) { image.Dispose(); throw new IOException($"Balık şablonu {i} okunamadı."); }
+                    templates.Add(image);
+                }
+                int waitSeconds=(int)timeout.Value; double minScore=(double)threshold.Value/100;
+                currentBaitIndex=Array.FindIndex(baitPoints,p=>p.HasValue); baitUseCounts=new int[5];
+                var cts=new CancellationTokenSource(); cancellation=cts;
+                status.Text="BOT ÇALIŞIYOR"; _=Task.Run(()=>BotLoop(cts,waitSeconds,minScore)); return true;
+            }
+            catch(Exception ex)
+            {
+                DualWindow.Release(gameHandle);
+                foreach(var image in templates) image.Dispose(); templates.Clear();
+                status.Text="HATA: "+ex.Message; return false;
+            }
+        }
+        public void Stop() { if(cancellation!=null) { cancellation.Cancel(); status.Text="Durduruluyor..."; } }
 private bool FindBite(double minScore)
 {
     if(!DualWindow.TryBounds(gameHandle,out var b) || b.Size!=gameSize || DualWindow.ProcessId(gameHandle)!=gamePid)
@@ -1085,9 +574,10 @@ else
             bestLocation = maxLocation;
         }
     }
-Post(()=>status.Text=$"Skor: {bestScore*100:F1}% | Client {clientNo}");
+Post(()=>status.Text=$"Balik bekleniyor | Skor: {bestScore*100:F1}%");
     return bestScore>=minScore;
 }
+
 private async Task BotLoop(CancellationTokenSource cts,int waitSeconds,double minScore)
 {
     var token=cts.Token;
@@ -1138,15 +628,15 @@ private async Task BotLoop(CancellationTokenSource cts,int waitSeconds,double mi
         Post(()=>{
             if(cancellation!=cts) return;
             cancellation=null; cts.Dispose();
-            start.Enabled=!licenseBlocked; stop.Enabled=false;
-            selectWindow.Enabled=!licenseBlocked; selectFish.Enabled=!licenseBlocked;
-            foreach(var button in chooseBaitButtons) button.Enabled=!licenseBlocked;
-            if(!licenseBlocked) status.Text=final;
+            if(!owner.licenseBlocked) status.Text=final;
+            owner.RefreshControls();
         });
     }
 }
 }
 
+
+}
 internal static class NativeInput
 {
     [StructLayout(LayoutKind.Sequential)]
