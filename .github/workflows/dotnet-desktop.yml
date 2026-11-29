@@ -9,6 +9,7 @@ on:
       - DUAL-CLIENT-V1-1
       - DUAL-CLIENT-V1-2
       - DUAL-CLIENT-V2
+      - DUAL-CLIENT-V2-1-FOCUS
 
 jobs:
   build:
@@ -28,5 +29,5 @@ jobs:
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
-          name: Metin2BalikBot-DUAL-CLIENT-V2-Windows-x64
+          name: Metin2BalikBot-DUAL-CLIENT-V2-1-FOCUS-Windows-x64
           path: publish/
