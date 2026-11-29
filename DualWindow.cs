@@ -64,12 +64,7 @@ internal static class DualWindow
             if(Emergency) throw new OperationCanceledException();
             if(!TryBounds(h,out var bounds) || bounds.Size!=size || ProcessId(h)!=pid)
                 throw new InvalidOperationException("Oyun penceresi kapali veya boyutu degisti.");
-            if(GetForegroundWindow()!=h)
-            {
-                SetForegroundWindow(h);
-                await Task.Delay(70,token);
-            }
-            if(!Focused(h)) throw new InvalidOperationException("Oyun odagi alinamadi; komut gonderilmedi.");
+            await EnsureFocusAsync(h,pid,size,token);
             token.ThrowIfCancellationRequested();
             if(relative.HasValue)
             {
@@ -81,6 +76,69 @@ internal static class DualWindow
             else NativeInput.PressSpace(h,token);
         }
         finally { input.Release(); }
+    }
+    [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",SetLastError=true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,UIntPtr wp,IntPtr lp,uint flags,uint timeout,out UIntPtr result);
+    internal static bool CaptionAt(IntPtr h,Point p)
+    {
+        if(At(p)!=h || p.X<short.MinValue || p.X>short.MaxValue ||
+           p.Y<short.MinValue || p.Y>short.MaxValue) return false;
+        int packed=unchecked((int)((uint)(ushort)p.X | ((uint)(ushort)p.Y<<16)));
+        return SendMessageTimeout(h,0x0084,UIntPtr.Zero,new IntPtr(packed),0x0002,80,out UIntPtr hit)!=IntPtr.Zero
+            && hit.ToUInt64()==2; // HTCAPTION, never game content or window buttons.
+    }
+    private static bool FindCaption(IntPtr h,Rectangle b,out Point point)
+    {
+        foreach(int y in new[]{12,18,24,30})
+        {
+            foreach(int x in new[]{b.Width/2,b.Width/3,b.Width/4})
+            {
+                var p=new Point(b.X+x,b.Y+y);
+                if(b.Contains(p)&&CaptionAt(h,p)) { point=p; return true; }
+            }
+        }
+        point=Point.Empty; return false;
+    }
+    private static async Task EnsureFocusAsync(IntPtr h,uint pid,Size size,CancellationToken token)
+    {
+        if(Focused(h)) return;
+        bool accepted=SetForegroundWindow(h);
+        await Task.Delay(70,token);
+        if(Focused(h)) return;
+        // Wait for normal foreground activation before trying a normal title-bar click.
+        for(int i=0;i<5;i++)
+        {
+            token.ThrowIfCancellationRequested();
+            if(Emergency) throw new OperationCanceledException();
+            await Task.Delay(60,token);
+            if(Focused(h)) return;
+        }
+        if(!TryBounds(h,out var b)||b.Size!=size||ProcessId(h)!=pid)
+            throw new InvalidOperationException("Pencere degisti; odaklama iptal edildi.");
+        if(!FindCaption(h,b,out Point caption))
+            throw new InvalidOperationException("Pencere odagi reddedildi; gorunur baslik cubugu bulunamadi. Oyunlari yan yana acin.");
+        token.ThrowIfCancellationRequested();
+        if(Emergency) throw new OperationCanceledException();
+        if(Focused(h)) return;
+        // Only a verified, visible title-bar location may be clicked.
+        var old=Cursor.Position;
+        try
+        {
+            Cursor.Position=caption;
+            if(!TryBounds(h,out var current)||current!=b||ProcessId(h)!=pid||
+                !CaptionAt(h,caption)||Cursor.Position!=caption)
+                throw new InvalidOperationException("Baslik cubugu konumu degisti; tiklama iptal edildi.");
+            NativeInput.ClickCaption(caption,h,token);
+        }
+        finally { if(Cursor.Position==caption&&!Emergency) Cursor.Position=old; }
+        for(int i=0;i<8;i++)
+        {
+            token.ThrowIfCancellationRequested();
+            if(Emergency) throw new OperationCanceledException();
+            await Task.Delay(65,token);
+            if(Focused(h)) { await Task.Delay(70,token); if(Focused(h)) return; }
+        }
+        throw new InvalidOperationException($"Pencere odagi alinamadi (Windows izin={accepted}); komut gonderilmedi.");
     }
     public static bool BringForCalibration(IntPtr h)
     {
