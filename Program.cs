@@ -727,6 +727,21 @@ public static void BringGameToFront(string windowTitle)
     ActivateGameWindow(windowTitle);
 }
 
+    public static void ClickCaption(Point p,IntPtr expected,CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if(DualWindow.Emergency) throw new OperationCanceledException();
+        if(Cursor.Position!=p || !DualWindow.CaptionAt(expected,p))
+            throw new InvalidOperationException("Baslik cubugu degisti; tiklama iptal edildi.");
+        var down=new INPUT { type=INPUT_MOUSE,U=new InputUnion { mi=new MOUSEINPUT { dwFlags=0x0002 } } };
+        var up=new INPUT { type=INPUT_MOUSE,U=new InputUnion { mi=new MOUSEINPUT { dwFlags=0x0004 } } };
+        if(SendInput(2,new[]{down,up},Marshal.SizeOf<INPUT>())!=2)
+        {
+            SendInput(1,new[]{up},Marshal.SizeOf<INPUT>());
+            throw new InvalidOperationException("Pencere etkinlestirme tiklamasi basarisiz.");
+        }
+    }
+
     public static void RightClick(Point p,IntPtr expected,CancellationToken token)
     {
         Point oldPosition = Cursor.Position;
